@@ -5,8 +5,9 @@ from collections import defaultdict, deque
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
-from halo.model_loading.tokenizer_backend import QWEN3_FALLBACK_CHARS, QwenRawTextEncoder
+from halo.model_loading.tokenizer_backend import QWEN3_ARROW_FALLBACK, QWEN3_FALLBACK_CHARS, QwenRawTextEncoder
 
 _QWEN_WORD_BOUNDARY = re.compile(r"(?<=[A-Za-z0-9]) (?=[A-Za-z0-9])")
 _BOUNDARY_WINDOW = 256
@@ -159,10 +160,8 @@ def _encode_bfd_documents(texts: list[str], encoder: QwenRawTextEncoder, eos_id:
     return pa.ListArray.from_arrays(offsets.astype(np.int32), pa.array(values))
 
 
-def pack_bfd_documents(tokens: pa.ListArray, capacity: int) -> pa.Table:
-    """Same stable descending order and FIFO bins, with a bitset lower-bound search."""
-    src_offsets = tokens.offsets.to_numpy()
-    lengths = np.diff(src_offsets)
+def _bfd_layout(lengths: np.ndarray, capacity: int) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
+    """Place documents in stable descending order, with FIFO ties for each bin capacity."""
     sorted_doc_ids = np.argsort(-lengths, kind="stable").tolist()
     remaining_mask = 1 << capacity
     open_bins = defaultdict(deque)
@@ -189,12 +188,74 @@ def pack_bfd_documents(tokens: pa.ListArray, capacity: int) -> pa.Table:
     doc_dest_lengths = lengths[document_indices]
     doc_dest_offsets = np.concatenate(([0], np.cumsum(doc_dest_lengths, dtype=np.int32))).astype(np.int32)
     bin_doc_offsets = np.concatenate(([0], np.cumsum([len(ids) for ids in doc_bins], dtype=np.int32))).astype(np.int32)
+    return document_indices, doc_dest_lengths, doc_dest_offsets, bin_doc_offsets
+
+
+def _packed_table(values: np.ndarray, lengths: np.ndarray, offsets: np.ndarray, bins: np.ndarray) -> pa.Table:
+    packed_ids = pa.ListArray.from_arrays(offsets[bins], pa.array(values))
+    packed_lengths = pa.ListArray.from_arrays(bins, pa.array(lengths))
+    return pa.table({"input_ids": packed_ids, "seq_lengths": packed_lengths})
+
+
+def pack_bfd_documents(tokens: pa.ListArray, capacity: int) -> pa.Table:
+    """Pack a contiguous array of tokenized documents."""
+    src_offsets = tokens.offsets.to_numpy()
+    document_indices, doc_dest_lengths, doc_dest_offsets, bin_doc_offsets = _bfd_layout(np.diff(src_offsets), capacity)
     values = np.empty(doc_dest_offsets[-1], dtype=np.int32)
     src = tokens.values.to_numpy()
     for doc, start, end in zip(
         document_indices, doc_dest_offsets[:-1].tolist(), doc_dest_offsets[1:].tolist(), strict=True
     ):
         values[start:end] = src[src_offsets[doc] : src_offsets[doc + 1]]
-    packed_ids = pa.ListArray.from_arrays(doc_dest_offsets[bin_doc_offsets], pa.array(values))
-    packed_lengths = pa.ListArray.from_arrays(bin_doc_offsets, pa.array(doc_dest_lengths))
-    return pa.table({"input_ids": packed_ids, "seq_lengths": packed_lengths})
+    return _packed_table(values, doc_dest_lengths, doc_dest_offsets, bin_doc_offsets)
+
+
+def _encode_arrow_strings(values: pa.Array, encoder: QwenRawTextEncoder) -> tuple[np.ndarray, np.ndarray]:
+    # This optional dependency is initialized inside the measured packing path before workers fork.
+    import awkward as ak  # noqa: PLC0415
+
+    _, offsets_buffer, bytes_buffer = values.buffers()
+    offset_type = np.int64 if pa.types.is_large_string(values.type) else np.int32
+    offsets = np.frombuffer(
+        offsets_buffer, dtype=offset_type, count=len(values) + 1, offset=values.offset * np.dtype(offset_type).itemsize
+    ).astype(np.int64, copy=False)
+    chars = ak.contents.NumpyArray(np.frombuffer(bytes_buffer, dtype=np.uint8), parameters={"__array__": "char"})
+    strings = ak.Array(
+        ak.contents.ListOffsetArray(ak.index.Index64(offsets), chars, parameters={"__array__": "string"})
+    )
+    return encoder.encode_bulk_buffers(strings)
+
+
+def pack_arrow_bfd(group: pa.Array, encoder: QwenRawTextEncoder, eos_id: int, capacity: int) -> pa.Table:
+    """Route Arrow documents without materializing audited text and write their tokens in packed order."""
+    needs_stock = pc.match_substring_regex(group, QWEN3_ARROW_FALLBACK).to_numpy(zero_copy_only=False)
+    native_rows = np.flatnonzero(~needs_stock)
+    stock_rows = np.flatnonzero(needs_stock)
+    lengths = np.empty(len(group), dtype=np.int32)
+    if len(native_rows):
+        native = pc.filter(group, pa.array(~needs_stock)) if len(stock_rows) else group
+        native_offsets, native_ids = _encode_arrow_strings(native, encoder)
+        native_lengths = np.diff(native_offsets)
+        native_kept = np.minimum(native_lengths, capacity)
+        needs_eos = native_lengths < capacity
+        lengths[native_rows] = native_kept + needs_eos
+    if len(stock_rows):
+        stock = pc.filter(group, pa.array(needs_stock)).to_pylist()
+        stock_tokens = encode_bfd_documents(stock, encoder, eos_id, capacity)
+        stock_offsets = stock_tokens.offsets.to_numpy()
+        stock_ids = stock_tokens.values.to_numpy()
+        lengths[stock_rows] = np.diff(stock_offsets)
+
+    order, packed_lengths, packed_offsets, bins = _bfd_layout(lengths, capacity)
+    destination = np.empty(len(group), dtype=np.int32)
+    destination[order] = packed_offsets[:-1]
+    values = np.empty(packed_offsets[-1], dtype=np.int32)
+    if len(native_rows):
+        starts = destination[native_rows]
+        values[starts[needs_eos] + native_kept[needs_eos]] = eos_id
+        for start, count, left in zip(starts, native_kept, native_offsets[:-1], strict=True):
+            values[start : start + count] = native_ids[left : left + count]
+    if len(stock_rows):
+        for start, left, right in zip(destination[stock_rows], stock_offsets[:-1], stock_offsets[1:], strict=True):
+            values[start : start + right - left] = stock_ids[left:right]
+    return _packed_table(values, packed_lengths, packed_offsets, bins)

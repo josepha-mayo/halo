@@ -22,7 +22,7 @@ from datasets.table import MemoryMappedTable, concat_tables
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, pack_document_batch, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.stream_encoded_lists import encode_bfd_documents, pack_bfd_documents
+from halo.data.preprocessed.stream_encoded_lists import encode_bfd_documents, pack_arrow_bfd
 from halo.data.sources.paths import parse_dataset_source
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.hardware import available_cpu_count
@@ -237,20 +237,20 @@ def _write_group(group: Path | tuple[int, int], eos_token_id: int, max_length: i
     assert worker_encoder is not None
     if isinstance(group, tuple):
         assert worker_text is not None
-        texts = worker_text.slice(*group).to_pylist()
+        text = worker_text.slice(*group)
     else:
         with pa.memory_map(str(group)) as source, pa.ipc.open_stream(source) as reader:
-            texts = reader.read_all().column(0).to_pylist()
+            text = reader.read_all().column(0)
         group.unlink()
-    tokens = encode_bfd_documents(texts, worker_encoder, eos_token_id, max_length)
-    packed = (
-        pack_bfd_documents(tokens, max_length)
-        if max_length <= 65536
-        else pack_document_batch(pa.table({"input_ids": tokens}), max_length, "bfd")
-    )
+    if isinstance(worker_encoder, QwenRawTextEncoder) and max_length <= 65536:
+        array = text.chunk(0) if text.num_chunks == 1 else text.combine_chunks()
+        packed = pack_arrow_bfd(array, worker_encoder, eos_token_id, max_length)
+    else:
+        tokens = encode_bfd_documents(text.to_pylist(), worker_encoder, eos_token_id, max_length)
+        packed = pack_document_batch(pa.table({"input_ids": tokens}), max_length, "bfd")
     with pa.ipc.new_stream(output_path, packed.schema) as writer:
         writer.write_table(packed)
-    return len(texts)
+    return len(text)
 
 
 def stream_packed_text(
@@ -268,16 +268,17 @@ def stream_packed_text(
     max_workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
     outputs = []
     accepted = 0
+    prepare_workers = encoder.prepare_for_fork if isinstance(encoder, QwenRawTextEncoder) else encoder.prepare
     # The reader joins before fork, so children inherit only immutable Arrow buffers.
     if staged_inputs is None:
         with prefetch_packed_text(parquet, config.text_field) as (source, ready):
-            encoder.prepare()
+            prepare_workers()
             ready.set()
             chunks, remaining = source.result()
         shared_text = pa.chunked_array(chunks, type=parquet.schema_arrow.field(config.text_field).type)
         inputs = _ordered_groups(shared_text, remaining)
     else:
-        encoder.prepare()
+        prepare_workers()
         shared_text = None
         inputs = staged_inputs
     max_groups = (rows + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS

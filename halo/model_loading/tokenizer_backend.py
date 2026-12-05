@@ -16,6 +16,7 @@ from transformers import AddedToken, Qwen2Tokenizer
 from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
 
 if TYPE_CHECKING:
+    import awkward as ak
     import numpy as np
     from transformers import PreTrainedTokenizer
 
@@ -50,6 +51,11 @@ _QWEN3_TOKENIZER_FILES = {
 # This audited alphabet is NFC as a whole: no combining marks or canonical composition pairs.
 # U+2000 and U+2001 normalize to other spaces. '<' is the added-token prefix.
 QWEN3_FALLBACK_CHARS = re.compile(r"[^\x00-\x3b\x3d-\xff\u2002-\u206f\u20a0-\u20cf]")
+QWEN3_ARROW_FALLBACK = re.sub(
+    r"\\u([0-9a-f]{4})|\\x([0-9a-f]{2})",
+    lambda match: r"\x{" + (match[1] or match[2]) + "}",
+    QWEN3_FALLBACK_CHARS.pattern,
+)
 
 
 def encode_raw_text_batch(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[int]]:
@@ -94,6 +100,17 @@ class QwenRawTextEncoder:
             else:
                 self._encoder = gigatoken.Tokenizer.from_json(self._backend_json)
                 self._backend_json = None
+
+    def prepare_for_fork(self) -> None:
+        """Initialize the serial encoder and its vocabulary cache once for forked packing workers."""
+        self.prepare()
+        self._encoder.encode_batch([""], parallel=False)
+
+    def encode_bulk_buffers(self, values: ak.Array) -> tuple[np.ndarray, np.ndarray]:
+        """Encode audited string buffers and return offsets and contiguous IDs."""
+        self.prepare()
+        layout = self._encoder.encode_batch(values, parallel=False).layout
+        return layout.offsets.data, layout.content.data
 
     def encode_bulk_flat(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
         """Return native document offsets and contiguous IDs for eligible text."""
