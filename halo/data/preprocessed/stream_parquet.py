@@ -41,7 +41,7 @@ from halo.data.preprocessed.stream_parquet_buffers import (
 from halo.data.sources.paths import parse_dataset_source
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.hardware import available_cpu_count
-from halo.model_loading.qwen_unicode_guard import QWEN3_UNICODE9_FALLBACK
+from halo.model_loading._native_arrow.routing import route_stock
 from halo.model_loading.tokenizer_backend import QwenRawTextEncoder
 
 logger = logging.getLogger(__name__)
@@ -182,7 +182,7 @@ def _put_group(records, stopped, item: tuple[str, Path | SharedText | str | None
 
 
 def _route_group(group: pa.ChunkedArray) -> tuple[pa.ChunkedArray, tuple[int, ...]]:
-    stock = pc.match_substring_regex(group, QWEN3_UNICODE9_FALLBACK).to_numpy(zero_copy_only=False)
+    stock = route_stock(group)
     return group, tuple(np.flatnonzero(stock).tolist())
 
 

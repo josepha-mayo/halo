@@ -7,7 +7,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from halo.model_loading.qwen_unicode_guard import QWEN3_UNICODE9_FALLBACK
+from halo.model_loading._native_arrow.routing import route_stock
 from halo.model_loading.tokenizer_backend import QWEN3_FALLBACK_CHARS, QwenRawTextEncoder
 
 _QWEN_WORD_BOUNDARY = re.compile(r"(?<=[A-Za-z0-9]) (?=[A-Za-z0-9])")
@@ -213,6 +213,18 @@ def pack_bfd_documents(tokens: pa.ListArray, capacity: int) -> pa.Table:
     return _packed_table(values, doc_dest_lengths, doc_dest_offsets, bin_doc_offsets)
 
 
+def _encode_direct_arrow(
+    values: pa.Array, encoder: QwenRawTextEncoder, capacity: int | None, rows: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    _, offsets_buffer, bytes_buffer = values.buffers()
+    dtype = np.dtype(np.int64 if pa.types.is_large_string(values.type) else np.int32)
+    offsets = np.frombuffer(offsets_buffer, dtype=dtype, count=len(values) + 1, offset=values.offset * dtype.itemsize)
+    assert encoder.arrow_encoder is not None
+    return encoder.arrow_encoder.encode_arrow(
+        np.frombuffer(bytes_buffer, dtype=np.uint8), offsets.astype(np.int64, copy=False), rows, capacity
+    )
+
+
 def _encode_arrow_strings(
     values: pa.Array, encoder: QwenRawTextEncoder, capacity: int, rows: np.ndarray | None = None
 ) -> list[np.ndarray]:
@@ -238,10 +250,25 @@ def _encode_arrow_strings(
     # pretoken. Keep it on the right. These rows passed the normalization
     # and added-token guard, so no cross-cut merge or rewrite is possible.
     short = [i for i in np.flatnonzero(ends != stops) if len(ids[i]) < capacity]
-    if short:
-        tails = encoder.encode_bulk_documents(bytes(chars[ends[i] : stops[i]]) for i in short)
-        for i, tail in zip(short, tails, strict=True):
-            ids[i] = np.concatenate((ids[i], tail[: capacity - len(ids[i])]))
+    for i in short:
+        cursor, stop = int(ends[i]), int(stops[i])
+        chunks = [ids[i]]
+        remaining = capacity - len(ids[i])
+        while cursor < stop and remaining:
+            # Many long articles need just a few more tokens. Limit each
+            # continuation without assuming a fixed number of bytes per token.
+            # No safe cut means the full remaining document must be encoded.
+            limit = cursor + max(1024, 6 * remaining)
+            cut = stop
+            if limit < stop:
+                boundary = _QWEN_WORD_BOUNDARY_BYTES.search(chars, limit, min(stop, limit + _BOUNDARY_WINDOW))
+                if boundary is not None:
+                    cut = boundary.start()
+            (tail,) = encoder.encode_bulk_documents((bytes(chars[cursor:cut]),))
+            chunks.append(tail[:remaining])
+            remaining -= len(chunks[-1])
+            cursor = cut
+        ids[i] = np.concatenate(chunks)
     return ids
 
 
@@ -255,16 +282,22 @@ def pack_arrow_bfd(
 ) -> pa.Table:
     """Route Arrow documents without materializing audited text and write their tokens in packed order."""
     if stock_positions is None:
-        needs_stock = pc.match_substring_regex(group, QWEN3_UNICODE9_FALLBACK).to_numpy(zero_copy_only=False)
+        needs_stock = route_stock(group)
     else:
         needs_stock = np.zeros(len(group), dtype=np.bool_)
         needs_stock[list(stock_positions)] = True
     native_rows = np.flatnonzero(~needs_stock)
     stock_rows = np.flatnonzero(needs_stock)
     lengths = np.empty(len(group), dtype=np.int32)
+    direct = getattr(encoder, "arrow_encoder", None)
     if len(native_rows):
-        native_ids = _encode_arrow_strings(group, encoder, capacity, native_rows if len(stock_rows) else None)
-        native_lengths = np.fromiter(map(len, native_ids), dtype=np.int32, count=len(native_ids))
+        selected = native_rows if len(stock_rows) else None
+        if direct is not None:
+            native_offsets, native_flat = _encode_direct_arrow(group, encoder, capacity, selected)
+            native_lengths = np.diff(native_offsets)
+        else:
+            native_ids = _encode_arrow_strings(group, encoder, capacity, selected)
+            native_lengths = np.fromiter(map(len, native_ids), dtype=np.int32, count=len(native_ids))
         native_kept = np.minimum(native_lengths, capacity)
         needs_eos = native_lengths < capacity
         lengths[native_rows] = native_kept + needs_eos
@@ -275,15 +308,21 @@ def pack_arrow_bfd(
         stock_ids = stock_tokens.values.to_numpy()
         lengths[stock_rows] = np.diff(stock_offsets)
 
-    order, packed_lengths, packed_offsets, bins = _bfd_layout(lengths, capacity)
+    if direct is None:
+        order, packed_lengths, packed_offsets, bins = _bfd_layout(lengths, capacity)
+    else:
+        order, packed_lengths, packed_offsets, bins = direct.layout(lengths, capacity)
     destination = np.empty(len(group), dtype=np.int32)
     destination[order] = packed_offsets[:-1]
     values = np.empty(packed_offsets[-1], dtype=np.int32)
     if len(native_rows):
         starts = destination[native_rows]
         values[starts[needs_eos] + native_kept[needs_eos]] = eos_id
-        for start, count, ids in zip(starts.tolist(), native_kept.tolist(), native_ids, strict=True):
-            values[start : start + count] = ids[:count]
+        if direct is not None:
+            direct.scatter(native_offsets, native_flat, starts, values.view(np.uint32))
+        else:
+            for start, count, ids in zip(starts.tolist(), native_kept.tolist(), native_ids, strict=True):
+                values[start : start + count] = ids[:count]
     if len(stock_rows):
         for start, left, right in zip(destination[stock_rows], stock_offsets[:-1], stock_offsets[1:], strict=True):
             values[start : start + right - left] = stock_ids[left:right]

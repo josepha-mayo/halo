@@ -12,7 +12,9 @@ from multiprocessing.connection import Client, Connection, Listener
 from pathlib import Path
 from threading import BoundedSemaphore
 
+from halo.data.preprocessed.qwen_pretokenizer import QwenPretokenizerFallback
 from halo.hardware import available_cpu_count
+from halo.model_loading._native_arrow import ArrowTokenizer
 from halo.model_loading.qwen_rank_loader import load_qwen_ranks
 from halo.model_loading.qwen_unicode_guard import QWEN3_ADDED_TOKEN_PREFIX
 from halo.model_loading.tokenizer_backend import QwenRawTextEncoder, load_local_qwen_stock_backend
@@ -117,6 +119,13 @@ def start_qwen_split_tokenizers(
     added_tokens = config["added_tokens_decoder"]
     eos_id = next(int(index) for index, token in added_tokens.items() if token["content"] == config["eos_token"])
     metadata = _StockMetadata(eos_id, max(map(int, added_tokens)) + 1)
+    if ArrowTokenizer is not None:
+        encoder = QwenRawTextEncoder(None, asset[1])
+        encoder.prepare_from_arrow(ArrowTokenizer(asset[1], audited_reachable=True, parallel=True))
+        encoder.use_stock_pretokenizer(QwenPretokenizerFallback(encoder, added_tokens))
+        encoder.prepare_for_fork()
+        yield encoder, metadata
+        return
     context = multiprocessing.get_context("fork")
     fallback = _Fallback("\0halo-qwen-" + secrets.token_hex(12), secrets.token_bytes(32))
     with Listener(fallback.address, family="AF_UNIX", backlog=32, authkey=fallback.key) as listener:

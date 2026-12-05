@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 from dataclasses import asdict
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -171,20 +172,33 @@ def _save_packed_arrow(splits: dict[str, Dataset], output_dir: str) -> bool:
     source_files = [Path(item["filename"]) for item in train.cache_files]
     if not source_files:
         return False
-    DatasetDict({"train": train.select([])}).save_to_disk(output_dir)
+    # Datasets 5.0.1 can reopen the existing IPC streams using these
+    # same metadata fields. Other versions use their own stock writer below.
     folder = Path(output_dir) / "train"
     state_file = folder / "state.json"
-    if not state_file.is_file():
-        return False
-    state = json.loads(state_file.read_text())
-    empty_files = state.get("_data_files")
-    if not isinstance(empty_files, list) or len(empty_files) > 1 or "_fingerprint" not in state:
-        return False
-    if empty_files:
-        empty = folder / empty_files[0]["filename"]
-        if not empty.is_file():
+    if version("datasets") == "5.0.1" and train._indices is None and not train.list_indexes():
+        folder.mkdir(parents=True, exist_ok=True)
+        (Path(output_dir) / "dataset_dict.json").write_text(json.dumps({"splits": ["train"]}))
+        info = asdict(train.info)
+        (folder / "dataset_info.json").write_text(json.dumps(dict(sorted(info.items())), indent=2))
+        state = {
+            key: getattr(train, key)
+            for key in ("_fingerprint", "_format_columns", "_format_kwargs", "_format_type", "_output_all_columns")
+        }
+        state["_split"] = str(train.split) if train.split is not None else None
+    else:
+        DatasetDict({"train": train.select([])}).save_to_disk(output_dir)
+        if not state_file.is_file():
             return False
-        empty.unlink()
+        state = json.loads(state_file.read_text())
+        empty_files = state.get("_data_files")
+        if not isinstance(empty_files, list) or len(empty_files) > 1 or "_fingerprint" not in state:
+            return False
+        if empty_files:
+            empty = folder / empty_files[0]["filename"]
+            if not empty.is_file():
+                return False
+            empty.unlink()
     targets = []
     for index, source in enumerate(source_files):
         filename = f"data-{index:05d}-of-{len(source_files):05d}.arrow"

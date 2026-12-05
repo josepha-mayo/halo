@@ -198,3 +198,22 @@ def test_sparse_native_spans_preserve_original_offsets(dtype):
     group = pa.array(["padding", "abc", "unselected", "xyz", "ü"], type=dtype).slice(1)
     rows = stream_encoded_lists._encode_arrow_strings(group, Encoder(), 64, np.array([0, 2, 3]))
     assert [x.tobytes() for x in rows] == [b"abc", b"xyz", "ü".encode()]
+
+
+def test_bounded_continuation_does_not_consume_an_unneeded_suffix():
+    calls = []
+
+    class Encoder:
+        def encode_bulk_documents(self, texts):
+            rows = []
+            for text in texts:
+                calls.append(text)
+                rows.append(np.full(text.count(b"x"), 5, dtype=np.uint32))
+            return rows
+
+    text = "x" + ("a " * 1100) + ("x " * 10000)
+    (ids,) = stream_encoded_lists._encode_arrow_strings(pa.array([text]), Encoder(), 64)
+    assert ids.tolist() == [5] * 64
+    assert len(calls) == 2
+    consumed = b"".join(calls)
+    assert text.encode().startswith(consumed) and len(consumed) < len(text) // 2

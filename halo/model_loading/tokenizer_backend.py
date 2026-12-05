@@ -73,6 +73,7 @@ class QwenRawTextEncoder:
         self._stock_encode = stock_encode
         self._stock_finish = stock_finish
         self._encoder = None
+        self.arrow_encoder = None
         self._serial_documents = False
 
     def __reduce__(self):
@@ -99,12 +100,17 @@ class QwenRawTextEncoder:
 
     def prepare(self) -> None:
         """Build the native model without starting encoder threads or filling the worker cache."""
-        if self._encoder is None:
+        if self._encoder is None and self.arrow_encoder is None:
             if self._backend_json is None:
                 self._encoder = gigatoken.Tokenizer(self._tokenizer.backend_tokenizer)
             else:
                 self._encoder = gigatoken.Tokenizer.from_json(self._backend_json)
                 self._backend_json = None
+
+    def prepare_from_arrow(self, encoder) -> None:
+        """Use the direct Arrow backend for this audited offline encoder."""
+        self.arrow_encoder = encoder
+        self._backend_json = None
 
     def prepare_from_ranks(self, encoder) -> None:
         """Use a freshly built rank-equivalent native encoder."""
@@ -124,12 +130,14 @@ class QwenRawTextEncoder:
     def encode_bulk_documents(self, texts: Iterable[str | bytes]) -> list[np.ndarray]:
         """Encode each audited document using the native prototype's vocabulary cache."""
         self.prepare()
+        if self.arrow_encoder is not None:
+            return [self.arrow_encoder.encode(text.encode() if isinstance(text, str) else text) for text in texts]
         return [self._encoder.encode(text) for text in texts]
 
     def encode_bulk_flat(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
         """Return native document offsets and contiguous IDs for eligible text."""
         self.prepare()
-        if self._serial_documents:
+        if self._serial_documents or self.arrow_encoder is not None:
             import numpy as np  # noqa: PLC0415
 
             rows = self.encode_bulk_documents(texts)
@@ -138,6 +146,15 @@ class QwenRawTextEncoder:
             return offsets, np.concatenate(rows) if rows else np.empty(0, dtype=np.uint32)
         layout = self._encoder.encode_batch(texts, parallel=False).layout
         return layout.offsets.data, layout.content.data
+
+    def use_stock_pretokenizer(self, fallback: Callable[[list[str]], list[list[int]]]) -> None:
+        """Share this encoder's merge tables with the stock pretokenizer."""
+        self._stock_encode = fallback
+
+    def encode_stock_pieces(self, pieces: list[bytes]) -> list[int]:
+        self.prepare()
+        assert self.arrow_encoder is not None
+        return self.arrow_encoder.encode_pieces(pieces).tolist()
 
     def encode_stock(self, texts: list[str]) -> list[list[int]]:
         """Encode fallback documents with the stock tokenizer."""
@@ -155,6 +172,13 @@ class QwenRawTextEncoder:
         if not bulk:
             return self.encode_stock(texts)
         self.prepare()
+        if self.arrow_encoder is not None:
+            encoded = [[] for _ in texts]
+            for index, ids in zip(bulk, self.encode_bulk_documents(texts[i] for i in bulk), strict=True):
+                encoded[index] = ids.tolist()
+            for index, ids in zip(stock, self.encode_stock([texts[i] for i in stock]), strict=True):
+                encoded[index] = ids
+            return encoded
         if not stock:
             return self._encoder.encode_batch_list(texts, parallel=False)
 
