@@ -1,0 +1,18 @@
+{
+  "incumbent": {
+    "median_seconds": 1.2745,
+    "samples_seconds": [
+      1.297,
+      1.252
+    ],
+    "packed_digest": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee"
+  },
+  "candidate": {
+    "median_seconds": 1.183,
+    "samples_seconds": [
+      1.19,
+      1.176
+    ],
+    "packed_digest": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee"
+  }
+}

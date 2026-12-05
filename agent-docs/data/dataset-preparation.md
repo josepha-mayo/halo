@@ -95,14 +95,16 @@ JSON directly to the native encoder.
 A single local, plain-schema Parquet file can stream through the audited Qwen3 text path for
 an unsharded BFD bake with EOS enabled and no held-out split. The reader groups accepted
 documents exactly as the standard packer does. A local audited snapshot starts a separate
-Parquet producer during tokenizer startup. The producer stages ordered Arrow groups
-through a bounded queue. Fork workers share one cold native tokenizer. Each worker
-starts packing as soon as it forks, and the coordinator sends the next group to a
-worker as it finishes. Workers write packed Arrow while the producer reads further
-input groups. Unsupported text fragments fall back to HF at boundaries that preserve
-Qwen tokenization. The standard
-DatasetDict layout and metadata stamp finalize the artifact. Local packed Arrow files
-can be linked directly into that layout once all workers finish.
+Parquet producer during tokenizer startup. It reads packing-sized batches and stages
+ordered Arrow groups through a bounded queue. Fork workers share one cold native
+tokenizer. Each worker starts packing as soon as it forks, and the coordinator sends
+the next group to a worker as it finishes. Workers write packed Arrow while the
+producer reads further input groups. Unsupported text fragments fall back to HF at boundaries that preserve
+Qwen tokenization. For a long native document, the encoder can stop at a word boundary
+once the exact prefix fills the sequence. It retries with the full document if the
+prefix falls short. The standard DatasetDict layout and metadata stamp finalize the
+artifact. Local packed Arrow files can be linked directly into that layout once all
+workers finish.
 
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
