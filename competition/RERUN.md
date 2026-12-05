@@ -5,7 +5,7 @@ The reference row is `qwen3-4b-data-processing-cpu16`. It measures preparation o
 | Revision | Commit |
 | --- | --- |
 | Stock Halo | `f954f04cc568610049f7ce008da531ad5d620661` |
-| Measured implementation | `5a5c6cba6f75c6df5233c3ff1287f7cbfdbc7908` |
+| Measured implementation | `a3914b44a5c78b050d144d516315d86a3cb652c1` |
 
 ## Repeat the timed A/B
 
@@ -33,7 +33,7 @@ docker run --rm --user "$(id -u):$(id -g)" --entrypoint python \
   scripts/benchmarks/reference/compare.py report /scratch/ab
 ```
 
-The recorded comparison measured **26.934 s** stock and **1.255 s** optimized in the scored clock, or **21.461×**. The launch-to-exit medians were **41.2 s** and **15.7 s**. The [reference result](evidence/under-1-34-early-workers/result.json) and [per-repeat summary](evidence/under-1-34-early-workers/verified-summary.json) contain the checks and timings.
+The recorded comparison measured **26.601 s** stock and **1.171 s** optimized in the scored clock, or **22.716×**. The launch-to-exit medians were **40.7 s** and **15.5 s**. The [reference result](evidence/packing-sized-reads/result.json) and [per-repeat summary](evidence/packing-sized-reads/verified-summary.json) contain the checks and timings.
 
 ## Verify the packed artifact on either revision
 
@@ -52,4 +52,4 @@ Each `REFERENCE_RESULT` record contains this `batch_digests_sha256`. It hashes t
 Both revisions process **100,000** input documents and publish **22,199** packed rows with **90,590,358** input tokens. The canonical sample Parquet SHA-256 is `6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf`.
 
 - [Halo reference benchmark guide](../agent-docs/optimization/reference-benchmarks.md)
-- [Timed Hugging Face job](https://huggingface.co/jobs/josephmayo/6b143766dccc34da9453f675)
+- [Timed Hugging Face job](https://huggingface.co/jobs/josephmayo/6b143b0a5f905d98005bd800)
