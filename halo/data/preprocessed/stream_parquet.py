@@ -1,5 +1,6 @@
 """Read, tokenize and pack ordered groups from a single local Parquet file."""
 
+import gc
 import logging
 import multiprocessing
 import os
@@ -228,6 +229,8 @@ def stage_parquet_inputs(
 
 def _initialize_worker(encoder: QwenRawTextEncoder, shared_text: pa.ChunkedArray | None) -> None:
     global worker_encoder, worker_text
+    # Keep the forked parent graph out of the worker collection cycle.
+    gc.freeze()
     worker_encoder = encoder
     worker_text = shared_text
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
