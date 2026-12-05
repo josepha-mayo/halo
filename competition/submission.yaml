@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Pipelined Arrow preparation for Qwen3"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Decode bounded Parquet page ranges in parallel and preserve exact best-fit-decreasing packing."
+description: "Decode Parquet page ranges in parallel, hand Arrow batches to worker groups in shared memory and preserve exact packing."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -72,21 +72,21 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 3717.9
-  value: 93808.6
+  baseline: 3689.2
+  value: 97943.2
   conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
-    per side, base f954f04cc568610049f7ce008da531ad5d620661, gain 25.2317 (+2423.17%): the geometric mean of the speedups
+    per side, base f954f04cc568610049f7ce008da531ad5d620661, gain 26.5485 (+2554.85%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 41.3/15.4, 15.7. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 25.8/25.9. The head''s warm-up launch in the clock over its measured median: whole sample 1.06. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.71/0.43 by process tree, 0.71/0.43
+    head''s warm-up launch: whole sample 41.6/15.4, 15.6. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 26.1/26.2. The head''s warm-up launch in the clock over its measured median: whole sample 1.07. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.72/0.44 by process tree, 0.72/0.44
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 3717.9
-    value: 93808.6
+    baseline: 3689.2
+    value: 97943.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -145,7 +145,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -162,22 +162,22 @@ writeup: "https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/evidence/parallel-parquet-pages/result.json", "competition/evidence/parallel-parquet-pages"]
+artifacts: ["competition/evidence/shared-parquet-dispatch/result.json", "competition/evidence/shared-parquet-dispatch"]
 agents: [{name: "Codex", model: "GPT-6"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-
-  Stock and candidate medians were 26.897 s and 1.066 s in the scored preparation clock,
-  and 41.3 s and 15.4 s from launch to exit. The candidate scored 25.232x on the unchanged
+  Stock and candidate medians were 27.106 s and 1.021 s in the scored preparation clock,
+  and 41.6 s and 15.4 s from launch to exit. The candidate scored 26.548x on the unchanged
   Qwen3 reference row. All six timed repeats shared packed SHA-256
   67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee
   over 22,199 packed rows and 90,590,358 input tokens from 100,000 documents.
-  The measured implementation is ecd8bc7000e9c26eee0c16792e6aa84004467ca3.
+  The measured implementation is d2b265e538a281f7380cd487998f31bd007be362.
   Stock-image rerun steps are in competition/RERUN.md. The same-job comparison used the
   official public downloads and a fresh checkout for each revision.
 
 limitations: >-
   Measured single-file local Parquet preparation with the audited Qwen3 tokenizer,
-  best-fit-decreasing packing and 16 pinned CPU workers. The measured path stages
-  bounded Arrow groups in local scratch. Cross-filesystem output placement can
+  best-fit-decreasing packing and 16 pinned CPU workers. The measured path hands Arrow groups through bounded shared memory
+  and can also stage them in local scratch. Cross-filesystem output placement can
   copy packed files when hard links are unavailable.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
