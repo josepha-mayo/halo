@@ -5,7 +5,7 @@
 - Category data-processing
 - Reference row qwen3-4b-data-processing-cpu16
 - Team lead @josepha-mayo
-- Submission branch `opt-hf-exact-prefix`
+- Submission branch [`opt-hf-exact-prefix`](https://github.com/josepha-mayo/halo/tree/opt-hf-exact-prefix)
 
 ## What changed
 
