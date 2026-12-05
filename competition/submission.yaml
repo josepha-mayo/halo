@@ -31,10 +31,10 @@ track: "opt-hf"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Shared Arrow preparation for Qwen3"
+title: "Pipelined Arrow preparation for Qwen3"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Share bounded decoded Arrow text with packing workers and reuse tokenizer serialization during exact cold preparation."
+description: "Overlap Parquet decoding, Qwen3 tokenizer startup and exact best-fit-decreasing packing."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it

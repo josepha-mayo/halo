@@ -4,10 +4,10 @@ import logging
 import multiprocessing
 import os
 import threading
-from collections.abc import Iterable, Iterator
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from collections.abc import Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from glob import has_magic
-from itertools import chain
 from pathlib import Path
 from time import perf_counter
 
@@ -20,7 +20,7 @@ from datasets.table import MemoryMappedTable, concat_tables
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, pack_document_batch, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.stream_encoded_lists import encode_bfd_documents
+from halo.data.preprocessed.stream_encoded_lists import encode_bfd_documents, pack_bfd_documents
 from halo.data.sources.paths import parse_dataset_source
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.hardware import available_cpu_count
@@ -28,13 +28,16 @@ from halo.model_loading.tokenizer_backend import QwenRawTextEncoder
 
 logger = logging.getLogger(__name__)
 
-# Keep the shared decoded UTF-8 buffer bounded. Larger inputs keep the streaming producer.
-_SHARED_TEXT_MAX_BYTES = 512 * 1024**2
-_SHARED_TEXT_BATCH_ROWS = 8 * PACK_BATCH_ROWS
+# Read a small prefix during startup, then decode remaining batches as workers pack.
+_READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
+_PREFETCH_BATCHES = 6
+_PREFETCH_BYTES = 96 * 1024**2
 
-# A forked child inherits immutable data and the compiled model before the Rust worker is used.
+# Forked children inherit the immutable prefix and compiled encoder.
 worker_encoder: QwenRawTextEncoder | None = None
 worker_text: pa.ChunkedArray | None = None
+
+type PackedTextInputs = tuple[list[pa.Array], Iterator[pa.Array]]
 
 
 def open_stream_parquet(path: str, config: PreprocessingConfig, test_size: float | None) -> pq.ParquetFile | None:
@@ -80,68 +83,60 @@ def open_stream_parquet(path: str, config: PreprocessingConfig, test_size: float
     return parquet
 
 
-def _text_batches(parquet: pq.ParquetFile, text_column: str, rows: int) -> Iterator[pa.Array]:
-    for batch in parquet.iter_batches(batch_size=rows, columns=[text_column], use_threads=False):
-        yield batch.column(0)
+def _accepted_batches(parquet: pq.ParquetFile, text_column: str) -> Iterator[pa.Array]:
+    for batch in parquet.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[text_column], use_threads=False):
+        values = batch.column(0)
+        keep = pc.not_equal(values, "")
+        if values.null_count or not pc.all(keep).as_py():
+            values = pc.filter(values, keep)
+        yield values
 
 
-def _text_groups(batches: Iterable[pa.Array]) -> Iterator[list[str]]:
-    """Yield groups of accepted documents, including groups spanning input batch boundaries."""
-    pending: list[str] = []
-    for values in batches:
-        # Strings are the only accepted input type. Empty and null drop, whitespace survives.
-        pending.extend(filter(None, values.to_pylist()))
-        for start in range(0, len(pending) - PACK_BATCH_ROWS + 1, PACK_BATCH_ROWS):
-            yield pending[start : start + PACK_BATCH_ROWS]
-        pending = pending[len(pending) // PACK_BATCH_ROWS * PACK_BATCH_ROWS :]
-    if pending:
-        yield pending
-
-
-def _projected_text_bytes(parquet: pq.ParquetFile, text_column: str) -> int:
-    """Estimate bytes for the physical text column, even when other columns are nested."""
-    metadata = parquet.metadata
-    first = metadata.row_group(0)
-    for index in range(first.num_columns):
-        if first.column(index).path_in_schema == text_column:
-            break
-    else:
-        return _SHARED_TEXT_MAX_BYTES + 1
-
+def _prepare_inputs(parquet: pq.ParquetFile, text_column: str) -> PackedTextInputs:
+    batches = _accepted_batches(parquet, text_column)
+    chunks = []
     total = 0
-    for group in range(metadata.num_row_groups):
-        total += metadata.row_group(group).column(index).total_uncompressed_size
-        if total > _SHARED_TEXT_MAX_BYTES:
+    for _ in range(_PREFETCH_BATCHES):
+        values = next(batches, None)
+        if values is None:
             break
-    return total
+        chunks.append(values)
+        total += values.nbytes
+        if total >= _PREFETCH_BYTES:
+            break
+    return chunks, batches
 
 
-def _prepare_inputs(
-    parquet: pq.ParquetFile, text_column: str
-) -> tuple[pa.ChunkedArray | None, Iterable[list[str] | tuple[int, int]]]:
-    """Keep small decoded inputs shared across forks and stream anything past the byte budget."""
-    if _projected_text_bytes(parquet, text_column) <= _SHARED_TEXT_MAX_BYTES:
-        chunks = []
-        total = 0
-        batches = _text_batches(parquet, text_column, _SHARED_TEXT_BATCH_ROWS)
-        for values in batches:
-            total += values.nbytes
-            if total > _SHARED_TEXT_MAX_BYTES:
-                # Dictionary-compressed Parquet can expand far past its footer estimate.
-                return None, _text_groups(chain(chunks, (values,), batches))
-            keep = pc.not_equal(values, "")
-            if values.null_count or not pc.all(keep).as_py():
-                values = pc.filter(values, keep)
-            chunks.append(values)
-        column = pa.chunked_array(chunks, type=parquet.schema_arrow.field(text_column).type)
-        groups = (
-            (start, min(PACK_BATCH_ROWS, len(column) - start)) for start in range(0, len(column), PACK_BATCH_ROWS)
-        )
-        return column, groups
+@contextmanager
+def prefetch_packed_text(parquet: pq.ParquetFile, text_column: str) -> Iterator[Future[PackedTextInputs]]:
+    """Start a bounded decode and join the reader before any packing worker forks."""
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        yield reader.submit(_prepare_inputs, parquet, text_column)
 
-    groups = _text_groups(_text_batches(parquet, text_column, PACK_BATCH_ROWS))
-    first = next(groups, None)
-    return None, chain((first,), groups) if first is not None else ()
+
+def _ordered_groups(
+    prefix: pa.ChunkedArray, remaining: Iterator[pa.Array]
+) -> Iterator[tuple[int, int] | pa.ChunkedArray]:
+    """Keep full packing batches intact even when input batches contain rejected documents."""
+    shared_rows = len(prefix) // PACK_BATCH_ROWS * PACK_BATCH_ROWS
+    for start in range(0, shared_rows, PACK_BATCH_ROWS):
+        yield start, PACK_BATCH_ROWS
+
+    tail = prefix.slice(shared_rows)
+    for values in remaining:
+        merged = pa.chunked_array([*tail.chunks, values], type=values.type)
+        end = len(merged) // PACK_BATCH_ROWS * PACK_BATCH_ROWS
+        for start in range(0, end, PACK_BATCH_ROWS):
+            yield merged.slice(start, PACK_BATCH_ROWS)
+        tail = merged.slice(end)
+    if len(tail):
+        yield tail
+
+
+def _stage_group(group: pa.ChunkedArray, target: Path) -> None:
+    table = pa.table({"text": group})
+    with pa.ipc.new_stream(target, table.schema) as writer:
+        writer.write_table(table)
 
 
 def _initialize_worker(encoder: QwenRawTextEncoder, shared_text: pa.ChunkedArray | None) -> None:
@@ -151,15 +146,21 @@ def _initialize_worker(encoder: QwenRawTextEncoder, shared_text: pa.ChunkedArray
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
-def _write_group(group: list[str] | tuple[int, int], eos_token_id: int, max_length: int, output_path: Path) -> int:
+def _write_group(group: Path | tuple[int, int], eos_token_id: int, max_length: int, output_path: Path) -> int:
     assert worker_encoder is not None
     if isinstance(group, tuple):
         assert worker_text is not None
         texts = worker_text.slice(*group).to_pylist()
     else:
-        texts = group
+        with pa.memory_map(str(group)) as source, pa.ipc.open_stream(source) as reader:
+            texts = reader.read_all().column(0).to_pylist()
+        group.unlink()
     tokens = encode_bfd_documents(texts, worker_encoder, eos_token_id, max_length)
-    packed = pack_document_batch(pa.table({"input_ids": tokens}), max_length, "bfd")
+    packed = (
+        pack_bfd_documents(tokens, max_length)
+        if max_length <= 65536
+        else pack_document_batch(pa.table({"input_ids": tokens}), max_length, "bfd")
+    )
     with pa.ipc.new_stream(output_path, packed.schema) as writer:
         writer.write_table(packed)
     return len(texts)
@@ -171,6 +172,8 @@ def stream_packed_text(
     config: PreprocessingConfig,
     eos_token_id: int,
     scratch: str,
+    *,
+    prepared: PackedTextInputs | None = None,
 ) -> Dataset:
     """Overlap Parquet decoding, native encoding and packed Arrow writes in source order."""
     started = perf_counter()
@@ -179,16 +182,16 @@ def stream_packed_text(
     outputs = []
     accepted = 0
     # The reader joins before fork, so children inherit only immutable Arrow buffers.
-    with ThreadPoolExecutor(max_workers=1) as reader:
-        source = reader.submit(_prepare_inputs, parquet, config.text_field)
-        encoder.prepare()
-        shared_text, inputs = source.result()
-    group_rows = len(shared_text) if shared_text is not None else rows
-    max_groups = (group_rows + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
+    if prepared is None:
+        with prefetch_packed_text(parquet, config.text_field) as source:
+            encoder.prepare()
+            prepared = source.result()
+    chunks, remaining = prepared
+    shared_text = pa.chunked_array(chunks, type=parquet.schema_arrow.field(config.text_field).type)
+    max_groups = (rows + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
     workers = min(max_workers, max_groups)
     logger.info("Streaming %d Parquet documents through %d ordered packing workers", rows, workers)
-    if shared_text is not None:
-        logger.info("Shared %.1f MiB of decoded text with packing workers", shared_text.nbytes / 1024**2)
+    logger.info("Shared %.1f MiB of prefetched text with packing workers", shared_text.nbytes / 1024**2)
     pending = set()
     if workers:
         with ProcessPoolExecutor(
@@ -197,13 +200,17 @@ def stream_packed_text(
             initializer=_initialize_worker,
             initargs=(encoder, shared_text),
         ) as pool:
-            for index, group in enumerate(inputs):
+            for index, group in enumerate(_ordered_groups(shared_text, remaining)):
                 if len(pending) == 2 * workers:
                     complete, pending = wait(pending, return_when=FIRST_COMPLETED)
                     accepted += sum(item.result() for item in complete)
                 output = Path(scratch) / f"packed-{index:06d}.arrow"
                 outputs.append(output)
-                pending.add(pool.submit(_write_group, group, eos_token_id, config.max_length, output))
+                payload = group
+                if isinstance(group, pa.ChunkedArray):
+                    payload = Path(scratch) / f"text-{index:06d}.arrow"
+                    _stage_group(group, payload)
+                pending.add(pool.submit(_write_group, payload, eos_token_id, config.max_length, output))
             accepted += sum(item.result() for item in pending)
 
     if not accepted:

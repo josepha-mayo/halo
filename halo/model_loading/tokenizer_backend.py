@@ -7,6 +7,7 @@ import hashlib
 import logging
 import re
 from importlib.metadata import version
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from transformers import Qwen2Tokenizer
@@ -38,6 +39,10 @@ _TRUNCATION_PROBE_LENGTH = 4
 # Serialized fast tokenizer of Qwen3-4B-Instruct-2507 at cdbee75f. Eligibility is a tokenizer property,
 # independent of the corpus and of the path the tokenizer was loaded from.
 _QWEN3_BULK_BACKEND_SHA256 = "41e00eccf531cffc2e562d38bdd879d41e5044ea279af5b73c6a32aabcc8fe04"
+_QWEN3_TOKENIZER_FILES = {
+    "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+    "tokenizer_config.json": "a62ff0a2472a0fa1b8eaabcb57c59b58afa42a22831dc141400b6e0cf2b65ce3",
+}
 # This audited alphabet is NFC as a whole: no combining marks or canonical composition pairs.
 # U+2000 and U+2001 normalize to other spaces. '<' is the added-token prefix.
 QWEN3_FALLBACK_CHARS = re.compile(r"[^\x00-\x3b\x3d-\xff\u2002-\u206f\u20a0-\u20cf]")
@@ -110,14 +115,33 @@ class QwenRawTextEncoder:
         return encoded
 
 
+def _qwen_raw_text_runtime_supported() -> bool:
+    return (
+        gigatoken is not None
+        and version("gigatoken") == "0.9.0"
+        and version("tokenizers") == "0.23.1"
+        and version("transformers") == "5.24.1"
+    )
+
+
+def has_local_qwen_raw_text_tokenizer(model_path: str) -> bool:
+    """Identify local assets eligible for speculative reading before HF constructs the tokenizer."""
+    root = Path(model_path)
+    if not root.is_dir() or not _qwen_raw_text_runtime_supported():
+        return False
+    try:
+        for name, digest in _QWEN3_TOKENIZER_FILES.items():
+            with (root / name).open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    return False
+    except OSError:
+        return False
+    return True
+
+
 def resolve_qwen_raw_text_encoder(tokenizer: PreTrainedTokenizer) -> QwenRawTextEncoder | None:
     """Return a worker-local encoder for the audited tokenizer and native library versions."""
-    if (
-        gigatoken is None
-        or version("gigatoken") != "0.9.0"
-        or version("tokenizers") != "0.23.1"
-        or version("transformers") != "5.24.1"
-    ):
+    if not _qwen_raw_text_runtime_supported():
         return None
     if type(tokenizer) is not Qwen2Tokenizer or tokenizer.split_special_tokens:
         return None

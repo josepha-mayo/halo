@@ -1,6 +1,7 @@
 """Build the clipped token lists consumed by the streaming BFD packer."""
 
 import re
+from collections import defaultdict, deque
 
 import numpy as np
 import pyarrow as pa
@@ -72,9 +73,7 @@ def _partition_document_fragments(
     return fragments, bulk, fallback, doc_boundaries
 
 
-def encode_bfd_documents(
-    texts: list[str], encoder: QwenRawTextEncoder, eos_id: int, max_length: int
-) -> pa.ListArray:
+def encode_bfd_documents(texts: list[str], encoder: QwenRawTextEncoder, eos_id: int, max_length: int) -> pa.ListArray:
     """Encode accepted documents in order and keep the BFD prefix of each EOS-terminated sequence."""
     if max_length < 1:
         raise ValueError("BFD sequence length must be positive.")
@@ -118,3 +117,44 @@ def encode_bfd_documents(
             values[start : start + length] = ids[:length]
 
     return pa.ListArray.from_arrays(offsets.astype(np.int32), pa.array(values))
+
+
+def pack_bfd_documents(tokens: pa.ListArray, capacity: int) -> pa.Table:
+    """Same stable descending order and FIFO bins, with a bitset lower-bound search."""
+    src_offsets = tokens.offsets.to_numpy()
+    lengths = np.diff(src_offsets)
+    sorted_doc_ids = np.argsort(-lengths, kind="stable").tolist()
+    remaining_mask = 1 << capacity
+    open_bins = defaultdict(deque)
+    doc_bins = []
+    for doc_idx in sorted_doc_ids:
+        length = int(lengths[doc_idx])
+        acceptable = remaining_mask >> length
+        space = length + (acceptable & -acceptable).bit_length() - 1
+        if space == capacity:
+            ids = []
+            doc_bins.append(ids)
+        else:
+            queue = open_bins[space]
+            ids = queue.popleft()
+            if not queue:
+                remaining_mask ^= 1 << space
+        ids.append(doc_idx)
+        remaining = space - length
+        if remaining:
+            open_bins[remaining].append(ids)
+            remaining_mask |= 1 << remaining
+
+    document_indices = [i for ids in doc_bins for i in ids]
+    doc_dest_lengths = lengths[document_indices]
+    doc_dest_offsets = np.concatenate(([0], np.cumsum(doc_dest_lengths, dtype=np.int32))).astype(np.int32)
+    bin_doc_offsets = np.concatenate(([0], np.cumsum([len(ids) for ids in doc_bins], dtype=np.int32))).astype(np.int32)
+    values = np.empty(doc_dest_offsets[-1], dtype=np.int32)
+    src = tokens.values.to_numpy()
+    for doc, start, end in zip(
+        document_indices, doc_dest_offsets[:-1].tolist(), doc_dest_offsets[1:].tolist(), strict=True
+    ):
+        values[start:end] = src[src_offsets[doc] : src_offsets[doc + 1]]
+    packed_ids = pa.ListArray.from_arrays(doc_dest_offsets[bin_doc_offsets], pa.array(values))
+    packed_lengths = pa.ListArray.from_arrays(bin_doc_offsets, pa.array(doc_dest_lengths))
+    return pa.table({"input_ids": packed_ids, "seq_lengths": packed_lengths})
