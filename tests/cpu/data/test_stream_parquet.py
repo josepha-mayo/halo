@@ -9,9 +9,9 @@ import pytest
 from datasets import Dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, coordinated_pack
+from halo.data.preprocessed import stream_parquet
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits
-from halo.data.preprocessed.stream_parquet import open_stream_parquet, stream_packed_text
 
 
 def _ids(text):
@@ -47,7 +47,10 @@ class _TestTokenizer:
     or multiprocessing.get_start_method(allow_none=True) not in (None, "fork"),
     reason="The streaming path requires a fork context.",
 )
-def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path):
+@pytest.mark.parametrize("shared_text", [True, False])
+def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, monkeypatch, shared_text):
+    if not shared_text:
+        monkeypatch.setattr(stream_parquet, "_SHARED_TEXT_MAX_BYTES", 1)
     documents = [chr(65 + index % 24) * (1 + index % 13) for index in range(PACK_BATCH_ROWS + 31)]
     documents[PACK_BATCH_ROWS - 3 : PACK_BATCH_ROWS - 3] = [
         None,
@@ -67,13 +70,13 @@ def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path):
         num_proc=2,
     )
     eos = 0
-    guard = open_stream_parquet(str(source), cfg, None)
+    guard = stream_parquet.open_stream_parquet(str(source), cfg, None)
     assert guard is not None
     scratch = tmp_path / "work"
     scratch.mkdir()
 
     with guard:
-        got = stream_packed_text(guard, _TestEncoder(), cfg, eos, str(scratch))
+        got = stream_parquet.stream_packed_text(guard, _TestEncoder(), cfg, eos, str(scratch))
     stock_tokens = [_ids(document) + [eos] for document in documents if document]
     want = coordinated_pack(Dataset.from_dict({"input_ids": stock_tokens}), cfg.max_length, num_proc=1)
     assert got[:]["input_ids"] == want[:]["input_ids"]
@@ -92,4 +95,4 @@ def test_streaming_preserves_other_parquet_column_interpretations(tmp_path):
     cfg = PreprocessingConfig(
         model_name_or_path="test-tokenizer", mode="text", pack_sequences=True, packing_strategy="bfd", num_proc=2
     )
-    assert open_stream_parquet(str(source), cfg, None) is None
+    assert stream_parquet.open_stream_parquet(str(source), cfg, None) is None

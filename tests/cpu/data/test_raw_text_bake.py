@@ -70,7 +70,8 @@ def test_qwen_bulk_encoder_preserves_order_and_routes_unsafe_documents(monkeypat
     encoder = tokenizer_backend.QwenRawTextEncoder(stock)
     mixed = ["Crème — €", "<|im_start|>literal", "plain raw text", "\U000330f6\U000f5460\ud05c", "e\u0301"]
     assert encoder(mixed) == document_ids(mixed)
+    assert encoder(["U+2000: \u2000", "U+2001: \u2001"]) == document_ids(["U+2000: \u2000", "U+2001: \u2001"])
     assert encoder(["another raw document"]) == document_ids(["another raw document"])
     assert bulk_batches == [[mixed[0], mixed[2]], ["another raw document"]]
-    assert stock_batches == [[mixed[1], mixed[3], mixed[4]]]
+    assert stock_batches == [[mixed[1], mixed[3], mixed[4]], ["U+2000: \u2000", "U+2001: \u2001"]]
     assert initialized == [stock.backend_tokenizer]

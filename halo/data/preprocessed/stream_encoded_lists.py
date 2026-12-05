@@ -1,15 +1,12 @@
 """Build the clipped token lists consumed by the streaming BFD packer."""
 
 import re
-from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
 
-if TYPE_CHECKING:
-    from halo.model_loading.tokenizer_backend import QwenRawTextEncoder
+from halo.model_loading.tokenizer_backend import QWEN3_FALLBACK_CHARS, QwenRawTextEncoder
 
-_STOCK_FRAGMENT_NEIGHBOR = re.compile(r"[^\x00-\x3b\x3d-\x7f]")
 _QWEN_WORD_BOUNDARY = re.compile(r"(?<=[A-Za-z0-9]) (?=[A-Za-z0-9])")
 _BOUNDARY_WINDOW = 256
 
@@ -18,7 +15,7 @@ def _split_stock_document(text: str) -> list[str]:
     """Try to isolate fallback characters at proven Qwen pretoken boundaries."""
     fragments = []
     start = 0
-    for match in _STOCK_FRAGMENT_NEIGHBOR.finditer(text):
+    for match in QWEN3_FALLBACK_CHARS.finditer(text):
         if match.start() < start:
             continue
 
@@ -43,7 +40,7 @@ def _split_stock_document(text: str) -> list[str]:
 
 
 def _partition_document_fragments(
-    texts: list[str], encoder: "QwenRawTextEncoder"
+    texts: list[str], encoder: QwenRawTextEncoder
 ) -> tuple[list[str], list[int], list[int], list[int]]:
     """Return fragments in document order, route indices, and cumulative document boundaries."""
     _, stock = encoder.partition(texts)
@@ -76,7 +73,7 @@ def _partition_document_fragments(
 
 
 def encode_bfd_documents(
-    texts: list[str], encoder: "QwenRawTextEncoder", eos_id: int, max_length: int
+    texts: list[str], encoder: QwenRawTextEncoder, eos_id: int, max_length: int
 ) -> pa.ListArray:
     """Encode accepted documents in order and keep the BFD prefix of each EOS-terminated sequence."""
     if max_length < 1:
