@@ -278,12 +278,13 @@ def bake(
         with contextlib.ExitStack() as startup:
             source = None
             if parquet is not None and has_local_qwen_raw_text_tokenizer(config.model_name_or_path):
-                source = startup.enter_context(prefetch_packed_text(parquet, config.text_field))
+                source, ready = startup.enter_context(prefetch_packed_text(parquet, config.text_field))
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
             encoder = resolve_qwen_raw_text_encoder(tokenizer_or_processor) if parquet is not None else None
             eos_token_id = tokenizer_or_processor.eos_token_id if encoder is not None else None
             if source is not None and encoder is not None and eos_token_id is not None:
                 encoder.prepare()
+                ready.set()
                 prepared = source.result()
         if encoder is not None and eos_token_id is not None:
             stack.enter_context(scratch_dataset_maps(scratch))
@@ -295,7 +296,9 @@ def bake(
             dataset = load_input_dataset(args)
             require_declared_columns(dataset, config, args.input)
             stack.enter_context(scratch_dataset_maps(scratch))
-            metadata = preprocess_dataset(dataset, tokenizer_or_processor, config, output_dir)["metadata"]
+            metadata = preprocess_dataset(
+                dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
+            )["metadata"]
 
     logger.info("=" * 60)
     logger.info("Preprocessing Complete")

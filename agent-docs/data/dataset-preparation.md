@@ -92,8 +92,8 @@ serialized backend use the standard HF path.
 
 A single local, plain-schema Parquet file can stream through the audited Qwen3 text path for
 an unsharded BFD bake with EOS enabled and no held-out split. The reader groups accepted
-documents exactly as the standard packer does. The reader can decode a bounded prefix
-during tokenizer startup. Fork workers share the decoded prefix and one cold native
+documents exactly as the standard packer does. The reader decodes a bounded prefix
+until tokenizer startup completes. Fork workers share the decoded prefix and one cold native
 tokenizer, then consume Arrow groups through a bounded queue. They pack native token
 buffers and write packed Arrow while the next input groups are read. Unsupported text
 fragments fall back to HF at boundaries that preserve Qwen tokenization. The standard

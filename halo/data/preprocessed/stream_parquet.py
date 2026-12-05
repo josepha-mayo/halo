@@ -30,8 +30,9 @@ logger = logging.getLogger(__name__)
 
 # Read a small prefix during startup, then decode remaining batches as workers pack.
 _READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
-_PREFETCH_BATCHES = 6
-_PREFETCH_BYTES = 96 * 1024**2
+_PREFETCH_BYTES = 224 * 1024**2
+_MIN_PREFETCH_BYTES = 96 * 1024**2
+_MIN_PREFETCH_BATCHES = 6
 
 # Forked children inherit the immutable prefix and compiled encoder.
 worker_encoder: QwenRawTextEncoder | None = None
@@ -92,26 +93,33 @@ def _accepted_batches(parquet: pq.ParquetFile, text_column: str) -> Iterator[pa.
         yield values
 
 
-def _prepare_inputs(parquet: pq.ParquetFile, text_column: str) -> PackedTextInputs:
+def _prepare_inputs(parquet: pq.ParquetFile, text_column: str, ready: threading.Event) -> PackedTextInputs:
     batches = _accepted_batches(parquet, text_column)
     chunks = []
     total = 0
-    for _ in range(_PREFETCH_BATCHES):
+    while total < _PREFETCH_BYTES:
+        if ready.is_set() and (len(chunks) >= _MIN_PREFETCH_BATCHES or total >= _MIN_PREFETCH_BYTES):
+            break
         values = next(batches, None)
         if values is None:
             break
         chunks.append(values)
         total += values.nbytes
-        if total >= _PREFETCH_BYTES:
-            break
     return chunks, batches
 
 
 @contextmanager
-def prefetch_packed_text(parquet: pq.ParquetFile, text_column: str) -> Iterator[Future[PackedTextInputs]]:
-    """Start a bounded decode and join the reader before any packing worker forks."""
+def prefetch_packed_text(
+    parquet: pq.ParquetFile, text_column: str
+) -> Iterator[tuple[Future[PackedTextInputs], threading.Event]]:
+    """Decode while tokenizer startup can hide the cost, then join before any worker forks."""
+    ready = threading.Event()
     with ThreadPoolExecutor(max_workers=1) as reader:
-        yield reader.submit(_prepare_inputs, parquet, text_column)
+        future = reader.submit(_prepare_inputs, parquet, text_column, ready)
+        try:
+            yield future, ready
+        finally:
+            ready.set()
 
 
 def _ordered_groups(
@@ -183,8 +191,9 @@ def stream_packed_text(
     accepted = 0
     # The reader joins before fork, so children inherit only immutable Arrow buffers.
     if prepared is None:
-        with prefetch_packed_text(parquet, config.text_field) as source:
+        with prefetch_packed_text(parquet, config.text_field) as (source, ready):
             encoder.prepare()
+            ready.set()
             prepared = source.result()
     chunks, remaining = prepared
     shared_text = pa.chunked_array(chunks, type=parquet.schema_arrow.field(config.text_field).type)

@@ -50,7 +50,7 @@ class _TestTokenizer:
 @pytest.mark.parametrize("shared_text", [True, False])
 def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, monkeypatch, shared_text):
     if not shared_text:
-        monkeypatch.setattr(stream_parquet, "_PREFETCH_BATCHES", 0)
+        monkeypatch.setattr(stream_parquet, "_PREFETCH_BYTES", 0)
     documents = [chr(65 + index % 24) * (1 + index % 13) for index in range(PACK_BATCH_ROWS + 31)]
     documents[PACK_BATCH_ROWS - 3 : PACK_BATCH_ROWS - 3] = [
         None,
