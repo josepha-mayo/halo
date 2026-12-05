@@ -35,7 +35,11 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    install_processor_backend,
+    resolve_qwen_raw_text_encoder,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
@@ -169,6 +173,15 @@ def _tokenize_text_dataset(
     dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
 ) -> Dataset:
     """Drop rejected documents in the write pass, before Arrow stores either list column."""
+    batch_encode = (
+        config.tokenizer_backend == "hf"
+        and not config.trust_remote_code
+        and isinstance(tokenizer, PreTrainedTokenizerFast)
+        and tokenizer.is_fast
+    )
+    raw_encoder = resolve_qwen_raw_text_encoder(tokenizer) if batch_encode else None
+    if raw_encoder is not None:
+        logger.info("Using accelerated Rust encoding for compatible Qwen3 raw documents.")
     tokenized = coordinated_map(
         dataset,
         functools.partial(
@@ -178,12 +191,8 @@ def _tokenize_text_dataset(
             text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
-            batch_encode=(
-                config.tokenizer_backend == "hf"
-                and not config.trust_remote_code
-                and isinstance(tokenizer, PreTrainedTokenizerFast)
-                and tokenizer.is_fast
-            ),
+            batch_encode=batch_encode,
+            raw_encoder=raw_encoder,
         ),
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
@@ -191,6 +200,7 @@ def _tokenize_text_dataset(
         batch_size=_TEXT_BATCH_ROWS,
         remove_columns=list(dataset.column_names),
         features=_TEXT_OUTPUT_FEATURES,
+        cache_key_extras={"raw_text_encoder": raw_encoder.cache_key} if raw_encoder is not None else None,
     )
     _check_rejected_rows(
         len(dataset),

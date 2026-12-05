@@ -1,4 +1,4 @@
-# Single-pass raw-text preparation
+# Audited Rust batch encoding for Qwen3
 
 - Track opt-hf
 - Model Qwen/Qwen3-4B-Instruct-2507
@@ -8,9 +8,9 @@
 
 ## What changed
 
-Halo tokenizes raw documents in batches and drops rejected documents before writing
-the token lists. Packing reads the resulting Arrow table directly. The benchmark
-checks that token IDs and packed document boundaries match the stock implementation.
+Halo routes documents compatible with the pinned Qwen3 tokenizer to Gigatoken’s Rust batch encoder.
+The standard Hugging Face path handles other documents. The reference benchmark checks token IDs
+and packed document boundaries against stock Halo.
 
 ## Result
 

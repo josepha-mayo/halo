@@ -19,6 +19,7 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.model_loading.tokenizer_backend import QwenRawTextEncoder, encode_raw_text_batch
 from halo.models.introspection.context_window import is_bounded_length
 
 _TEXT_RENDER_KNOBS = (
@@ -161,16 +162,17 @@ def tokenize_text_batch(
     append_eos: bool,
     truncate: bool,
     batch_encode: bool,
+    raw_encoder: QwenRawTextEncoder | None = None,
 ) -> dict[str, list[list[int]]]:
     """Encode nonempty documents in order and return only rows with trainable tokens."""
     texts = [text for text in rows.get(text_field, ()) if isinstance(text, str) and text]
     if not texts:
         return {"input_ids": [], "attention_mask": []}
 
-    if batch_encode:
-        encoded = tokenizer(texts, add_special_tokens=False, truncation=False, return_attention_mask=False)[
-            "input_ids"
-        ]
+    if raw_encoder is not None:
+        encoded = raw_encoder(texts)
+    elif batch_encode:
+        encoded = encode_raw_text_batch(tokenizer, texts)
     else:
         encoded = (tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts)
 

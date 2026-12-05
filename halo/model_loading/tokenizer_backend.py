@@ -3,8 +3,14 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
+import unicodedata
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Literal, get_args
+
+from transformers import Qwen2Tokenizer
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
@@ -28,6 +34,70 @@ _PROBE_TEXTS = (
 _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
+
+# Serialized fast tokenizer of Qwen3-4B-Instruct-2507 at cdbee75f. Eligibility is a tokenizer property,
+# independent of the corpus and of the path the tokenizer was loaded from.
+_QWEN3_BULK_BACKEND_SHA256 = "41e00eccf531cffc2e562d38bdd879d41e5044ea279af5b73c6a32aabcc8fe04"
+# Bound the fast path to stable letter/whitespace classes and leave '<' (the added-token prefix) to HF.
+_QWEN3_BULK_TEXT = re.compile(r"[^\x00-\x3b\x3d-\xff\u2000-\u206f\u20a0-\u20cf]")
+
+
+def encode_raw_text_batch(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[int]]:
+    """Encode unpadded, untruncated documents without model-added tokens."""
+    return tokenizer(texts, add_special_tokens=False, truncation=False, return_attention_mask=False)["input_ids"]
+
+
+class QwenRawTextEncoder:
+    """Accelerate audited Qwen document batches and retain HF semantics for other inputs."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizer):
+        self._tokenizer = tokenizer
+        self._encoder = None
+
+    def __reduce__(self):
+        return type(self), (self._tokenizer,)
+
+    @property
+    def cache_key(self) -> tuple[str, str, str]:
+        """Identity of the native path and its audited document guard."""
+        return "gigatoken-qwen3-nfc", version("gigatoken"), _QWEN3_BULK_TEXT.pattern
+
+    def __call__(self, texts: list[str]) -> list[list[int]]:
+        """Select the backend per document and restore the original order."""
+        bulk, stock = [], []
+        for index, text in enumerate(texts):
+            safe = _QWEN3_BULK_TEXT.search(text) is None and (text.isascii() or unicodedata.is_normalized("NFC", text))
+            (bulk if safe else stock).append(index)
+
+        if not bulk:
+            return encode_raw_text_batch(self._tokenizer, texts)
+        if self._encoder is None:
+            self._encoder = gigatoken.Tokenizer(self._tokenizer.backend_tokenizer)
+        if not stock:
+            return self._encoder.encode_batch_list(texts, parallel=False)
+
+        encoded = [[] for _ in texts]
+        fast = self._encoder.encode_batch_list([texts[i] for i in bulk], parallel=False)
+        for index, ids in zip(bulk, fast, strict=True):
+            encoded[index] = ids
+        for index, ids in zip(stock, encode_raw_text_batch(self._tokenizer, [texts[i] for i in stock]), strict=True):
+            encoded[index] = ids
+        return encoded
+
+
+def resolve_qwen_raw_text_encoder(tokenizer: PreTrainedTokenizer) -> QwenRawTextEncoder | None:
+    """Return a worker-local encoder for the audited tokenizer and native library versions."""
+    if (
+        gigatoken is None
+        or version("gigatoken") != "0.9.0"
+        or version("tokenizers") != "0.23.1"
+        or version("transformers") != "5.24.1"
+    ):
+        return None
+    if type(tokenizer) is not Qwen2Tokenizer or tokenizer.split_special_tokens:
+        return None
+    signature = hashlib.sha256(tokenizer.backend_tokenizer.to_str().encode()).hexdigest()
+    return QwenRawTextEncoder(tokenizer) if signature == _QWEN3_BULK_BACKEND_SHA256 else None
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
