@@ -1,0 +1,26 @@
+{
+  "incumbent": {
+    "median_seconds": 1.159,
+    "samples_seconds": [
+      1.17,
+      1.148
+    ],
+    "packed_digest": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee"
+  },
+  "fanout": {
+    "median_seconds": 1.0555,
+    "samples_seconds": [
+      1.065,
+      1.046
+    ],
+    "packed_digest": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee"
+  },
+  "fused": {
+    "median_seconds": 1.197,
+    "samples_seconds": [
+      1.101,
+      1.293
+    ],
+    "packed_digest": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee"
+  }
+}

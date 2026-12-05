@@ -1,0 +1,11 @@
+{
+  "id": "6b14614a5f905d98005c389f",
+  "url": "https://huggingface.co/jobs/josephmayo/6b14614a5f905d98005c389f",
+  "stage": "COMPLETED",
+  "flavor": "rtx-pro-6000",
+  "started_at": "2026-12-05T19:09:03.133000+00:00",
+  "finished_at": "2026-12-05T19:15:33.635000+00:00",
+  "runtime_seconds": 390.502,
+  "artifact_chunk_count": 26,
+  "expected_artifact_chunk_count": 26
+}
