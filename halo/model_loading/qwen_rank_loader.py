@@ -3,7 +3,6 @@
 import json
 import multiprocessing
 from binascii import b2a_base64
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,11 +14,18 @@ def _vocabulary_part(data: bytes) -> bytes:
     # quotes and backslashes before the mapping back to source bytes.
     direct = {*range(33, 127), *range(161, 173), *range(174, 256)}
     remap = dict(enumerate((i for i in range(256) if i not in direct), 256))
-    vocab = json.loads(b"{" + data + b"}")
+    # In this byte alphabet, space is always represented as U+0120.
+    # Reverse it in bulk, leaving common ASCII words ready to encode directly.
+    vocab = json.loads(b"{" + data.replace(b"\xc4\xa0", b" ") + b"}")
     return b"".join(
-        b2a_base64(word.translate(remap).encode("latin1"), newline=False) + b" %d\n" % index
+        b2a_base64(word.encode() if word.isascii() else word.translate(remap).encode("latin1"), newline=False)
+        + b" %d\n" % index
         for word, index in vocab.items()
     )
+
+
+def _write_part(path: Path, data: bytes) -> None:
+    path.write_bytes(_vocabulary_part(data))
 
 
 def load_qwen_ranks(source: bytes):
@@ -43,9 +49,28 @@ def load_qwen_ranks(source: bytes):
         ranks = Path(scratch) / "tokenizer.model"
         config = Path(scratch) / "tokenizer_config.json"
         config.write_bytes(b"{}")
-        with (
-            ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("fork")) as pool,
-            ranks.open("wb") as stream,
-        ):
-            stream.writelines(pool.map(_vocabulary_part, parts))
+        # Child processes inherit the read-only source. Write independent
+        # chunks instead of sending the vocabulary twice through pickle pipes.
+        # The calling process encodes a share while the children run.
+        ctx = multiprocessing.get_context("fork")
+        jobs = []
+        try:
+            for index, data in enumerate(parts[1:], 1):
+                path = Path(scratch) / f"ranks-{index}"
+                child = ctx.Process(target=_write_part, args=(path, data))
+                child.start()
+                jobs.append((child, path))
+            with ranks.open("wb") as stream:
+                stream.write(_vocabulary_part(parts[0]))
+                for child, path in jobs:
+                    child.join()
+                    if child.exitcode:
+                        raise RuntimeError(f"Qwen rank worker failed with exit code {child.exitcode}")
+                    stream.write(path.read_bytes())
+        finally:
+            for child, _ in jobs:
+                if child.is_alive():
+                    child.kill()
+                child.join()
+                child.close()
         return Tokenizer(BPETokenizer.from_tiktoken_model(ranks, config, "qwen2"))

@@ -168,8 +168,9 @@ def _bfd_layout(lengths: np.ndarray, capacity: int) -> tuple[list[int], np.ndarr
     remaining_mask = 1 << capacity
     open_bins = defaultdict(deque)
     doc_bins = []
+    sizes = lengths.tolist()
     for doc_idx in sorted_doc_ids:
-        length = int(lengths[doc_idx])
+        length = sizes[doc_idx]
         acceptable = remaining_mask >> length
         space = length + (acceptable & -acceptable).bit_length() - 1
         if space == capacity:
@@ -212,28 +213,35 @@ def pack_bfd_documents(tokens: pa.ListArray, capacity: int) -> pa.Table:
     return _packed_table(values, doc_dest_lengths, doc_dest_offsets, bin_doc_offsets)
 
 
-def _encode_arrow_strings(values: pa.Array, encoder: QwenRawTextEncoder, capacity: int) -> list[np.ndarray]:
+def _encode_arrow_strings(
+    values: pa.Array, encoder: QwenRawTextEncoder, capacity: int, rows: np.ndarray | None = None
+) -> list[np.ndarray]:
+    """Gather byte offsets, never a second full Arrow text column."""
     _, offsets_buffer, bytes_buffer = values.buffers()
-    offset_type = np.int64 if pa.types.is_large_string(values.type) else np.int32
-    offsets = np.frombuffer(
-        offsets_buffer, dtype=offset_type, count=len(values) + 1, offset=values.offset * np.dtype(offset_type).itemsize
-    )
+    dtype = np.dtype(np.int64 if pa.types.is_large_string(values.type) else np.int32)
+    offsets = np.frombuffer(offsets_buffer, dtype=dtype, count=len(values) + 1, offset=values.offset * dtype.itemsize)
     chars = memoryview(bytes_buffer)
-    ends = offsets[1:].copy()
-    cutoff = max(2048, capacity * 11 // 2)
-    for index in np.flatnonzero(np.diff(offsets) > cutoff):
-        limit = offsets[index] + cutoff
-        boundary = _QWEN_WORD_BOUNDARY_BYTES.search(chars, limit, min(ends[index], limit + _BOUNDARY_WINDOW))
+    starts = offsets[:-1] if rows is None else offsets[rows]
+    stops = offsets[1:] if rows is None else offsets[rows + 1]
+    ends = stops.copy()
+    cutoff = max(2048, capacity * 9 // 2)
+    for index in np.flatnonzero(stops - starts > cutoff):
+        limit = int(starts[index]) + cutoff
+        boundary = _QWEN_WORD_BOUNDARY_BYTES.search(chars, limit, min(int(stops[index]), limit + _BOUNDARY_WINDOW))
         if boundary is not None:
             ends[index] = boundary.start()
+
     ids = encoder.encode_bulk_documents(
-        bytes(chars[left:right]) for left, right in zip(offsets[:-1], ends, strict=True)
+        bytes(chars[left:right]) for left, right in zip(starts.tolist(), ends.tolist(), strict=True)
     )
-    # The ASCII word boundary preserves all preceding tokens. Use the full document
-    # if the candidate did not fill the sequence budget.
-    for index in np.flatnonzero(ends != offsets[1:]):
-        if len(ids[index]) < capacity:
-            (ids[index],) = encoder.encode_bulk_documents((bytes(chars[offsets[index] : offsets[index + 1]]),))
+    # At an ASCII alnum-space-alnum cut, the space starts a new Qwen
+    # pretoken. Keep it on the right. These rows passed the normalization
+    # and added-token guard, so no cross-cut merge or rewrite is possible.
+    short = [i for i in np.flatnonzero(ends != stops) if len(ids[i]) < capacity]
+    if short:
+        tails = encoder.encode_bulk_documents(bytes(chars[ends[i] : stops[i]]) for i in short)
+        for i, tail in zip(short, tails, strict=True):
+            ids[i] = np.concatenate((ids[i], tail[: capacity - len(ids[i])]))
     return ids
 
 
@@ -255,14 +263,13 @@ def pack_arrow_bfd(
     stock_rows = np.flatnonzero(needs_stock)
     lengths = np.empty(len(group), dtype=np.int32)
     if len(native_rows):
-        native = pc.filter(group, pa.array(~needs_stock)) if len(stock_rows) else group
-        native_ids = _encode_arrow_strings(native, encoder, capacity)
-        native_lengths = np.fromiter((len(ids) for ids in native_ids), dtype=np.int32, count=len(native_ids))
+        native_ids = _encode_arrow_strings(group, encoder, capacity, native_rows if len(stock_rows) else None)
+        native_lengths = np.fromiter(map(len, native_ids), dtype=np.int32, count=len(native_ids))
         native_kept = np.minimum(native_lengths, capacity)
         needs_eos = native_lengths < capacity
         lengths[native_rows] = native_kept + needs_eos
     if len(stock_rows):
-        stock = pc.filter(group, pa.array(needs_stock)).to_pylist()
+        stock = pc.take(group, pa.array(stock_rows)).to_pylist()
         stock_tokens = encode_bfd_documents(stock, encoder, eos_id, capacity)
         stock_offsets = stock_tokens.offsets.to_numpy()
         stock_ids = stock_tokens.values.to_numpy()
@@ -275,7 +282,7 @@ def pack_arrow_bfd(
     if len(native_rows):
         starts = destination[native_rows]
         values[starts[needs_eos] + native_kept[needs_eos]] = eos_id
-        for start, count, ids in zip(starts, native_kept, native_ids, strict=True):
+        for start, count, ids in zip(starts.tolist(), native_kept.tolist(), native_ids, strict=True):
             values[start : start + count] = ids[:count]
     if len(stock_rows):
         for start, left, right in zip(destination[stock_rows], stock_offsets[:-1], stock_offsets[1:], strict=True):
