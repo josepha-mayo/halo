@@ -22,7 +22,7 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits, preprocess_dataset
-from halo.data.preprocessed.stream_parquet import open_stream_parquet, prefetch_packed_text, stream_packed_text
+from halo.data.preprocessed.stream_parquet import open_stream_parquet, stage_parquet_inputs, stream_packed_text
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
@@ -278,30 +278,26 @@ def bake(
         parquet = open_stream_parquet(args.input, config, args.test_size) if local_output else None
         if parquet is not None:
             stack.callback(parquet.close)
-        prepared = None
-        with contextlib.ExitStack() as startup:
-            asset = None
-            if parquet is not None and not any(
-                (config.pad_token, config.eos_token, config.bos_token, config.chat_template)
-            ):
-                asset = read_local_qwen_tokenizer_files(config.model_name_or_path)
-            if asset is not None:
-                source, ready = startup.enter_context(prefetch_packed_text(parquet, config.text_field))
-                logger.info("Loading tokenizer from %s", config.model_name_or_path)
-                encoder = load_local_qwen_raw_text_encoder(*asset)
-                tokenizer_or_processor = encoder.hf_tokenizer
-            else:
-                source = None
-                tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-                encoder = resolve_qwen_raw_text_encoder(tokenizer_or_processor) if parquet is not None else None
-            eos_token_id = tokenizer_or_processor.eos_token_id if encoder is not None else None
-            if source is not None and encoder is not None and eos_token_id is not None:
-                encoder.prepare()
-                ready.set()
-                prepared = source.result()
-        if encoder is not None and eos_token_id is not None:
+        asset = None
+        if parquet is not None and not any(
+            (config.pad_token, config.eos_token, config.bos_token, config.chat_template)
+        ):
+            asset = read_local_qwen_tokenizer_files(config.model_name_or_path)
+        staged_inputs = None
+        if asset is not None:
             stack.enter_context(scratch_dataset_maps(scratch))
-            train = stream_packed_text(parquet, encoder, config, eos_token_id, scratch, prepared=prepared)
+            staged_inputs = stack.enter_context(stage_parquet_inputs(parquet, config, scratch))
+            logger.info("Loading tokenizer from %s", config.model_name_or_path)
+            encoder = load_local_qwen_raw_text_encoder(*asset)
+            tokenizer_or_processor = encoder.hf_tokenizer
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            encoder = resolve_qwen_raw_text_encoder(tokenizer_or_processor) if parquet is not None else None
+        eos_token_id = tokenizer_or_processor.eos_token_id if encoder is not None else None
+        if encoder is not None and eos_token_id is not None:
+            if staged_inputs is None:
+                stack.enter_context(scratch_dataset_maps(scratch))
+            train = stream_packed_text(parquet, encoder, config, eos_token_id, scratch, staged_inputs=staged_inputs)
             metadata = finalize_preprocessed_splits({"train": train}, tokenizer_or_processor, config, output_dir)[
                 "metadata"
             ]

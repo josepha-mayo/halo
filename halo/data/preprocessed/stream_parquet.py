@@ -4,11 +4,13 @@ import logging
 import multiprocessing
 import os
 import threading
+import traceback
 from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from glob import has_magic
 from pathlib import Path
+from queue import Empty, Full
 from time import perf_counter
 
 import pyarrow as pa
@@ -147,6 +149,83 @@ def _stage_group(group: pa.ChunkedArray, target: Path) -> None:
         writer.write_table(table)
 
 
+def _put_group(records, stopped, item: tuple[str, Path | str | None]) -> bool:
+    while not stopped.is_set():
+        try:
+            records.put(item, timeout=0.1)
+            return True
+        except Full:
+            continue
+    return False
+
+
+def _stage_parquet_inputs(parquet: pq.ParquetFile, text_column: str, scratch: str, records, stopped) -> None:
+    """Decode Arrow outside the tokenizer's interpreter and stage source-order packing groups."""
+    try:
+        prefix = pa.chunked_array([], type=parquet.schema_arrow.field(text_column).type)
+        groups = _ordered_groups(prefix, _accepted_batches(parquet, text_column))
+        for index, group in enumerate(groups):
+            if stopped.is_set():
+                return
+            assert isinstance(group, pa.ChunkedArray)
+            path = Path(scratch) / f"text-{index:06d}.arrow"
+            _stage_group(group, path)
+            if not _put_group(records, stopped, ("group", path)):
+                return
+        _put_group(records, stopped, ("done", None))
+    except Exception:
+        _put_group(records, stopped, ("error", traceback.format_exc()))
+    finally:
+        parquet.close()
+        if stopped.is_set():
+            # The consumer can exit early. Do not join the producer's blocked queue feeder.
+            records.cancel_join_thread()
+        records.close()
+
+
+def _staged_groups(process, records) -> Iterator[Path]:
+    while True:
+        try:
+            state, payload = records.get(timeout=0.1)
+        except Empty:
+            if process.exitcode is not None:
+                raise RuntimeError(
+                    f"Parquet reader exited ({process.exitcode}) before it finished staging input"
+                ) from None
+            continue
+        if state == "done":
+            return
+        if state == "error":
+            raise RuntimeError(f"Parquet reader failed to stage input:\n{payload}")
+        assert isinstance(payload, Path)
+        yield payload
+
+
+@contextmanager
+def stage_parquet_inputs(
+    parquet: pq.ParquetFile, config: PreprocessingConfig, scratch: str
+) -> Iterator[Iterator[Path]]:
+    """Overlap the tokenizer with an independently scheduled, bounded Parquet reader."""
+    context = multiprocessing.get_context("fork")
+    workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
+    records = context.Queue(maxsize=2 * workers)
+    stopped = context.Event()
+    process = context.Process(
+        target=_stage_parquet_inputs, args=(parquet, config.text_field, scratch, records, stopped), daemon=True
+    )
+    process.start()
+    try:
+        yield _staged_groups(process, records)
+    finally:
+        stopped.set()
+        process.join(timeout=1)
+        if process.is_alive():
+            process.kill()
+            process.join()
+        process.close()
+        records.close()
+
+
 def _initialize_worker(encoder: QwenRawTextEncoder, shared_text: pa.ChunkedArray | None) -> None:
     global worker_encoder, worker_text
     worker_encoder = encoder
@@ -181,7 +260,7 @@ def stream_packed_text(
     eos_token_id: int,
     scratch: str,
     *,
-    prepared: PackedTextInputs | None = None,
+    staged_inputs: Iterator[Path] | None = None,
 ) -> Dataset:
     """Overlap Parquet decoding, native encoding and packed Arrow writes in source order."""
     started = perf_counter()
@@ -190,17 +269,24 @@ def stream_packed_text(
     outputs = []
     accepted = 0
     # The reader joins before fork, so children inherit only immutable Arrow buffers.
-    if prepared is None:
+    if staged_inputs is None:
         with prefetch_packed_text(parquet, config.text_field) as (source, ready):
             encoder.prepare()
             ready.set()
-            prepared = source.result()
-    chunks, remaining = prepared
-    shared_text = pa.chunked_array(chunks, type=parquet.schema_arrow.field(config.text_field).type)
+            chunks, remaining = source.result()
+        shared_text = pa.chunked_array(chunks, type=parquet.schema_arrow.field(config.text_field).type)
+        inputs = _ordered_groups(shared_text, remaining)
+    else:
+        encoder.prepare()
+        shared_text = None
+        inputs = staged_inputs
     max_groups = (rows + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
     workers = min(max_workers, max_groups)
     logger.info("Streaming %d Parquet documents through %d ordered packing workers", rows, workers)
-    logger.info("Shared %.1f MiB of prefetched text with packing workers", shared_text.nbytes / 1024**2)
+    if shared_text is None:
+        logger.info("Parquet reader process feeds ordered Arrow groups to packing workers")
+    else:
+        logger.info("Shared %.1f MiB of prefetched text with packing workers", shared_text.nbytes / 1024**2)
     pending = set()
     if workers:
         with ProcessPoolExecutor(
@@ -209,7 +295,7 @@ def stream_packed_text(
             initializer=_initialize_worker,
             initargs=(encoder, shared_text),
         ) as pool:
-            for index, group in enumerate(_ordered_groups(shared_text, remaining)):
+            for index, group in enumerate(inputs):
                 if len(pending) == 2 * workers:
                     complete, pending = wait(pending, return_when=FIRST_COMPLETED)
                     accepted += sum(item.result() for item in complete)

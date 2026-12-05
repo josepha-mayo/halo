@@ -47,9 +47,9 @@ class _TestTokenizer:
     or multiprocessing.get_start_method(allow_none=True) not in (None, "fork"),
     reason="The streaming path requires a fork context.",
 )
-@pytest.mark.parametrize("shared_text", [True, False])
-def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, monkeypatch, shared_text):
-    if not shared_text:
+@pytest.mark.parametrize("input_mode", ["shared_prefix", "no_prefix", "reader_process"])
+def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, monkeypatch, input_mode):
+    if input_mode == "no_prefix":
         monkeypatch.setattr(stream_parquet, "_PREFETCH_BYTES", 0)
     documents = [chr(65 + index % 24) * (1 + index % 13) for index in range(PACK_BATCH_ROWS + 31)]
     documents[PACK_BATCH_ROWS - 3 : PACK_BATCH_ROWS - 3] = [
@@ -76,7 +76,13 @@ def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, mo
     scratch.mkdir()
 
     with guard:
-        got = stream_parquet.stream_packed_text(guard, _TestEncoder(), cfg, eos, str(scratch))
+        if input_mode == "reader_process":
+            with stream_parquet.stage_parquet_inputs(guard, cfg, str(scratch)) as staged:
+                got = stream_parquet.stream_packed_text(
+                    guard, _TestEncoder(), cfg, eos, str(scratch), staged_inputs=staged
+                )
+        else:
+            got = stream_parquet.stream_packed_text(guard, _TestEncoder(), cfg, eos, str(scratch))
     stock_tokens = [_ids(document) + [eos] for document in documents if document]
     want = coordinated_pack(Dataset.from_dict({"input_ids": stock_tokens}), cfg.max_length, num_proc=1)
     assert got[:]["input_ids"] == want[:]["input_ids"]
