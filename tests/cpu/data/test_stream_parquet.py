@@ -131,7 +131,7 @@ def test_staged_worker_failure_reaches_coordinator(tmp_path, monkeypatch, abrupt
         stream_parquet._pack_staged_groups(groups, _TestEncoder(), 0, 32, str(tmp_path), 6)
 
 
-def test_native_prefix_retries_when_tokens_do_not_fill_capacity():
+def test_native_prefix_extends_only_short_rows_at_a_safe_boundary():
     calls = []
 
     class Encoder:
@@ -139,16 +139,16 @@ def test_native_prefix_retries_when_tokens_do_not_fill_capacity():
             docs = list(texts)
             calls.extend(docs)
             return [
-                np.ones(len(text) if text.startswith(b"a") else len(text) // 100, dtype=np.uint32) for text in docs
+                np.ones(len(text) if text.startswith(b"a") else text.count(b"b"), dtype=np.uint32) for text in docs
             ]
 
-    first, second = "az " * 1500, "bz " * 1500
+    first, second = "az " * 1500, "b" + "z " * 1500 + "b"
     group = pa.array(["ignored", first, second], type=pa.large_string()).slice(1)
     fast, retried = stream_encoded_lists._encode_arrow_strings(group, Encoder(), 64)
     assert len(calls) == 3
     assert len(calls[0]) < len(first) and len(fast) >= 64
-    assert len(calls[1]) < len(second) and calls[2] == second.encode()
-    assert len(retried) == len(second) // 100
+    assert calls[2].startswith(b" ") and calls[1] + calls[2] == second.encode()
+    assert len(retried) == 2
 
 
 def test_streaming_preserves_other_parquet_column_interpretations(tmp_path):
@@ -187,3 +187,14 @@ def test_shared_parquet_slot_rebases_sliced_chunks(data_type):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("dtype", [pa.string(), pa.large_string()])
+def test_sparse_native_spans_preserve_original_offsets(dtype):
+    class Encoder:
+        def encode_bulk_documents(self, texts):
+            return [np.frombuffer(text, dtype=np.uint8) for text in texts]
+
+    group = pa.array(["padding", "abc", "unselected", "xyz", "ü"], type=dtype).slice(1)
+    rows = stream_encoded_lists._encode_arrow_strings(group, Encoder(), 64, np.array([0, 2, 3]))
+    assert [x.tobytes() for x in rows] == [b"abc", b"xyz", "ü".encode()]
