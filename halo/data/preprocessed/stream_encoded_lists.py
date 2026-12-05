@@ -1,0 +1,123 @@
+"""Build the clipped token lists consumed by the streaming BFD packer."""
+
+import re
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pyarrow as pa
+
+if TYPE_CHECKING:
+    from halo.model_loading.tokenizer_backend import QwenRawTextEncoder
+
+_STOCK_FRAGMENT_NEIGHBOR = re.compile(r"[^\x00-\x3b\x3d-\x7f]")
+_QWEN_WORD_BOUNDARY = re.compile(r"(?<=[A-Za-z0-9]) (?=[A-Za-z0-9])")
+_BOUNDARY_WINDOW = 256
+
+
+def _split_stock_document(text: str) -> list[str]:
+    """Try to isolate fallback characters at proven Qwen pretoken boundaries."""
+    fragments = []
+    start = 0
+    for match in _STOCK_FRAGMENT_NEIGHBOR.finditer(text):
+        if match.start() < start:
+            continue
+
+        # Before an ASCII alnum-space-alnum separator's space, the left pretoken has ended.
+        # Keep that space on the right, where NFC and the audited whitespace-free added tokens
+        # cannot join it to the preceding document fragment.
+        left = start
+        for cut in _QWEN_WORD_BOUNDARY.finditer(text, max(start, match.start() - _BOUNDARY_WINDOW), match.start()):
+            left = cut.start()
+        next_cut = _QWEN_WORD_BOUNDARY.search(text, match.end(), match.end() + _BOUNDARY_WINDOW)
+        end = next_cut.start() if next_cut is not None else len(text)
+        if left > start:
+            fragments.append(text[start:left])
+        fragments.append(text[left:end])
+        if end == len(text):
+            return fragments
+        start = end
+
+    if start < len(text):
+        fragments.append(text[start:])
+    return fragments or [text]
+
+
+def _partition_document_fragments(
+    texts: list[str], encoder: "QwenRawTextEncoder"
+) -> tuple[list[str], list[int], list[int], list[int]]:
+    """Return fragments in document order, route indices, and cumulative document boundaries."""
+    _, stock = encoder.partition(texts)
+    if not stock:
+        return texts, list(range(len(texts))), [], list(range(len(texts) + 1))
+
+    stock_documents = set(stock)
+    fragments, bulk, fallback, candidates = [], [], [], []
+    doc_boundaries = [0]
+    for index, text in enumerate(texts):
+        start = len(fragments)
+        if index in stock_documents:
+            parts = _split_stock_document(text)
+            fragments.extend(parts)
+            if len(parts) > 1:
+                candidates.extend(range(start, len(fragments)))
+            else:
+                fallback.append(start)
+        else:
+            fragments.append(text)
+            bulk.append(start)
+        doc_boundaries.append(len(fragments))
+
+    candidate_bulk, candidate_stock = encoder.partition([fragments[index] for index in candidates])
+    bulk.extend(candidates[index] for index in candidate_bulk)
+    fallback.extend(candidates[index] for index in candidate_stock)
+    bulk.sort()
+    fallback.sort()
+    return fragments, bulk, fallback, doc_boundaries
+
+
+def encode_bfd_documents(
+    texts: list[str], encoder: "QwenRawTextEncoder", eos_id: int, max_length: int
+) -> pa.ListArray:
+    """Encode accepted documents in order and keep the BFD prefix of each EOS-terminated sequence."""
+    if max_length < 1:
+        raise ValueError("BFD sequence length must be positive.")
+
+    fragments, bulk, stock, doc_boundaries = _partition_document_fragments(texts, encoder)
+    fragment_lengths = np.empty(len(fragments), dtype=np.int64)
+    if bulk:
+        bulk_offsets, bulk_ids = encoder.encode_bulk_flat([fragments[i] for i in bulk])
+        fragment_lengths[bulk] = np.diff(bulk_offsets)
+    if stock:
+        stock_ids = encoder.encode_stock([fragments[i] for i in stock])
+        fragment_lengths[stock] = [len(ids) for ids in stock_ids]
+
+    fragment_offsets = np.zeros(len(fragments) + 1, dtype=np.int64)
+    np.cumsum(fragment_lengths, out=fragment_offsets[1:])
+    doc_offsets = fragment_offsets[doc_boundaries]
+    lengths = np.diff(doc_offsets)
+    kept = np.minimum(lengths, max_length)
+    needs_eos = lengths < max_length
+    offsets = np.zeros(len(texts) + 1, dtype=np.int64)
+    np.cumsum(kept + needs_eos, out=offsets[1:])
+    if offsets[-1] > np.iinfo(np.int32).max:
+        raise OverflowError("Packed input batch exceeds the Arrow list offset range.")
+    values = np.empty(offsets[-1], dtype=np.int32)
+    values[offsets[1:][needs_eos] - 1] = eos_id
+
+    # Clip fragments within the complete document's token prefix, and append EOS only once.
+    fragment_documents = np.repeat(np.arange(len(texts)), np.diff(doc_boundaries))
+    position_in_doc = fragment_offsets[:-1] - doc_offsets[fragment_documents]
+    fragment_kept = np.minimum(fragment_lengths, np.maximum(kept[fragment_documents] - position_in_doc, 0))
+    starts = offsets[fragment_documents] + position_in_doc
+    if bulk:
+        for index, begin in zip(bulk, bulk_offsets[:-1], strict=True):
+            length = fragment_kept[index]
+            start = starts[index]
+            values[start : start + length] = bulk_ids[begin : begin + length]
+    if stock:
+        for index, ids in zip(stock, stock_ids, strict=True):
+            length = fragment_kept[index]
+            start = starts[index]
+            values[start : start + length] = ids[:length]
+
+    return pa.ListArray.from_arrays(offsets.astype(np.int32), pa.array(values))

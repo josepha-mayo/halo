@@ -90,6 +90,13 @@ with Gigatoken 0.9.0. The HF path handles documents outside the audited NFC char
 and documents that may contain literal added tokens. Tokenizer overrides that change the
 serialized backend use the standard HF path.
 
+A single local, plain-schema Parquet file can stream through the audited Qwen3 text path for
+an unsharded BFD bake with EOS enabled and no held-out split. The reader groups accepted
+documents exactly as the standard packer does. Fork workers share one cold native
+tokenizer, use native token buffers for BFD, and stage packed Arrow while the next groups
+are read. Unsupported text fragments fall back to HF at boundaries that preserve Qwen
+tokenization. The standard DatasetDict writer and metadata stamp finalize the artifact.
+
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
 That is `PADDED_SPAN_POLICY` (no end-of-sequence fallback), and `PACKED_SPAN_POLICY` under `--pack_sequences`, where a turn with no terminator anywhere, and no other role's turn after it, ends at the sequence end. Preprocessed and runtime training therefore see identical loss masks, image tokens included (masked after the span refill on both paths).

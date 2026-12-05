@@ -1,0 +1,95 @@
+"""The local Parquet bake preserves ordered BFD groups and the standard artifact."""
+
+import multiprocessing
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from datasets import Dataset, load_from_disk
+
+from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, coordinated_pack
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.preparation import finalize_preprocessed_splits
+from halo.data.preprocessed.stream_parquet import open_stream_parquet, stream_packed_text
+
+
+def _ids(text):
+    return [ord(character) for character in text.strip()]
+
+
+class _TestEncoder:
+    def prepare(self):
+        pass
+
+    def partition(self, texts):
+        bulk, stock = [], []
+        for index, text in enumerate(texts):
+            (bulk if text.isascii() else stock).append(index)
+        return bulk, stock
+
+    def encode_bulk_flat(self, texts):
+        rows = [_ids(text) for text in texts]
+        offsets = np.cumsum([0, *(len(row) for row in rows)], dtype=np.int64)
+        return offsets, np.array([token for row in rows for token in row], dtype=np.uint32)
+
+    def encode_stock(self, texts):
+        return [_ids(text) for text in texts]
+
+
+class _TestTokenizer:
+    def __len__(self):
+        return 256
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods()
+    or multiprocessing.get_start_method(allow_none=True) not in (None, "fork"),
+    reason="The streaming path requires a fork context.",
+)
+def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path):
+    documents = [chr(65 + index % 24) * (1 + index % 13) for index in range(PACK_BATCH_ROWS + 31)]
+    documents[PACK_BATCH_ROWS - 3 : PACK_BATCH_ROWS - 3] = [
+        None,
+        "",
+        "   ",
+        "abc" * 29,
+        "déjà vu",
+    ]
+    source = tmp_path / "text.parquet"
+    pq.write_table(pa.table({"text": documents, "unused": list(range(len(documents)))}), source, row_group_size=137)
+    cfg = PreprocessingConfig(
+        model_name_or_path="test-tokenizer",
+        mode="text",
+        pack_sequences=True,
+        packing_strategy="bfd",
+        max_length=32,
+        num_proc=2,
+    )
+    eos = 0
+    guard = open_stream_parquet(str(source), cfg, None)
+    assert guard is not None
+    scratch = tmp_path / "work"
+    scratch.mkdir()
+
+    with guard:
+        got = stream_packed_text(guard, _TestEncoder(), cfg, eos, str(scratch))
+    stock_tokens = [_ids(document) + [eos] for document in documents if document]
+    want = coordinated_pack(Dataset.from_dict({"input_ids": stock_tokens}), cfg.max_length, num_proc=1)
+    assert got[:]["input_ids"] == want[:]["input_ids"]
+    assert got[:]["seq_lengths"] == want[:]["seq_lengths"]
+
+    output = tmp_path / "out"
+    saved = finalize_preprocessed_splits({"train": got}, _TestTokenizer(), cfg, str(output))
+    assert saved["metadata"].total_train_examples == len(want)
+    assert load_from_disk(str(output))["train"][:] == got[:]
+
+
+def test_streaming_preserves_other_parquet_column_interpretations(tmp_path):
+    source = tmp_path / "data.parquet"
+    schema = pa.schema([("text", pa.string())], metadata={b"huggingface": b"{}"})
+    pq.write_table(pa.Table.from_pylist([{"text": "hello"}], schema), source)
+    cfg = PreprocessingConfig(
+        model_name_or_path="test-tokenizer", mode="text", pack_sequences=True, packing_strategy="bfd", num_proc=2
+    )
+    assert open_stream_parquet(str(source), cfg, None) is None

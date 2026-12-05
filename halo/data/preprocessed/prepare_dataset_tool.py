@@ -21,13 +21,15 @@ from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.preparation import finalize_preprocessed_splits, preprocess_dataset
+from halo.data.preprocessed.stream_parquet import open_stream_parquet, stream_packed_text
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
+from halo.model_loading.tokenizer_backend import resolve_qwen_raw_text_encoder
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -258,16 +260,34 @@ def bake_scratch_path(destination: str) -> str:
 
 
 def bake(
-    dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
+    args: PrepareDatasetArguments,
+    tokenizer_or_processor,
+    config: PreprocessingConfig,
+    output_dir: str,
+    scratch: str,
+    *,
+    local_output: bool,
 ) -> None:
-    """Every intermediate map writes ``scratch``, cleared of a killed bake's first and removed afterwards, since no
-    later run re-reads them."""
+    """Prepare the staged artifact, removing scratch that no later run can reuse."""
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
-    with scratch_dataset_maps(scratch):
-        metadata = preprocess_dataset(
-            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
-        )["metadata"]
+    with contextlib.ExitStack() as stack:
+        parquet = open_stream_parquet(args.input, config, args.test_size) if local_output else None
+        if parquet is not None:
+            stack.callback(parquet.close)
+        encoder = resolve_qwen_raw_text_encoder(tokenizer_or_processor) if parquet is not None else None
+        eos_token_id = tokenizer_or_processor.eos_token_id if encoder is not None else None
+        if encoder is not None and eos_token_id is not None:
+            stack.enter_context(scratch_dataset_maps(scratch))
+            train = stream_packed_text(parquet, encoder, config, eos_token_id, scratch)
+            metadata = finalize_preprocessed_splits({"train": train}, tokenizer_or_processor, config, output_dir)[
+                "metadata"
+            ]
+        else:
+            dataset = load_input_dataset(args)
+            require_declared_columns(dataset, config, args.input)
+            stack.enter_context(scratch_dataset_maps(scratch))
+            metadata = preprocess_dataset(dataset, tokenizer_or_processor, config, output_dir)["metadata"]
 
     logger.info("=" * 60)
     logger.info("Preprocessing Complete")
@@ -344,11 +364,9 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
-        require_declared_columns(dataset, config, args.input)
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            bake(args, tokenizer_or_processor, config, staged, scratch, local_output=output_type == "local")
             if output_type == "local":
                 publish_local_output(staged, destination)
         except BaseException:

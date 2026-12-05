@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 _scratch_cache_dir: str | None = None
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
-_PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -467,11 +467,17 @@ def coordinated_map_and_filter(
     return filtered
 
 
+def pack_document_batch(rows: pa.Table, seq_length: int, strategy: str) -> pa.Table:
+    """Pack one ordered group, with the same boundaries and algorithm as TRL's batched map."""
+    return _TRL_PACKERS[strategy](rows, seq_length)
+
+
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
-    packer = _TRL_PACKERS[strategy]
+    """Pack each group from a ``batch_start``, independently as in TRL's map."""
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    return pa.concat_tables(
+        [pack_document_batch(rows[start : start + PACK_BATCH_ROWS], seq_length, strategy) for start in starts]
+    )
 
 
 def coordinated_pack(
@@ -492,7 +498,7 @@ def coordinated_pack(
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy

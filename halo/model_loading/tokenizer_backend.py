@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from transformers import Qwen2Tokenizer
 
 if TYPE_CHECKING:
+    import numpy as np
     from transformers import PreTrainedTokenizer
 
 try:
@@ -62,17 +63,39 @@ class QwenRawTextEncoder:
         """Identity of the native path and its audited document guard."""
         return "gigatoken-qwen3-nfc", version("gigatoken"), _QWEN3_BULK_TEXT.pattern
 
-    def __call__(self, texts: list[str]) -> list[list[int]]:
-        """Select the backend per document and restore the original order."""
+    @staticmethod
+    def partition(texts: list[str]) -> tuple[list[int], list[int]]:
+        """Return bulk and stock document positions in input order."""
         bulk, stock = [], []
         for index, text in enumerate(texts):
-            safe = _QWEN3_BULK_TEXT.search(text) is None and (text.isascii() or unicodedata.is_normalized("NFC", text))
+            if text.isascii():
+                safe = "<" not in text
+            else:
+                safe = _QWEN3_BULK_TEXT.search(text) is None and unicodedata.is_normalized("NFC", text)
             (bulk if safe else stock).append(index)
+        return bulk, stock
 
-        if not bulk:
-            return encode_raw_text_batch(self._tokenizer, texts)
+    def prepare(self) -> None:
+        """Build the native model without starting encoder threads or filling the worker cache."""
         if self._encoder is None:
             self._encoder = gigatoken.Tokenizer(self._tokenizer.backend_tokenizer)
+
+    def encode_bulk_flat(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
+        """Return native document offsets and contiguous IDs for eligible text."""
+        self.prepare()
+        layout = self._encoder.encode_batch(texts, parallel=False).layout
+        return layout.offsets.data, layout.content.data
+
+    def encode_stock(self, texts: list[str]) -> list[list[int]]:
+        """Encode documents through the stock HF path."""
+        return encode_raw_text_batch(self._tokenizer, texts)
+
+    def __call__(self, texts: list[str]) -> list[list[int]]:
+        """Select the backend per document and restore the original order."""
+        bulk, stock = self.partition(texts)
+        if not bulk:
+            return self.encode_stock(texts)
+        self.prepare()
         if not stock:
             return self._encoder.encode_batch_list(texts, parallel=False)
 
@@ -80,7 +103,7 @@ class QwenRawTextEncoder:
         fast = self._encoder.encode_batch_list([texts[i] for i in bulk], parallel=False)
         for index, ids in zip(bulk, fast, strict=True):
             encoded[index] = ids
-        for index, ids in zip(stock, encode_raw_text_batch(self._tokenizer, [texts[i] for i in stock]), strict=True):
+        for index, ids in zip(stock, self.encode_stock([texts[i] for i in stock]), strict=True):
             encoded[index] = ids
         return encoded
 

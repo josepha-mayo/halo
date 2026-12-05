@@ -209,6 +209,18 @@ def preprocess_dataset(
     )
     splits = {"train": train_data, "test": test_data}
     tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
+    return finalize_preprocessed_splits(tokenized, tokenizer_or_processor, config, output_dir, eos_token_ids)
+
+
+def finalize_preprocessed_splits(
+    tokenized: dict[str, Dataset],
+    tokenizer_or_processor: Any,
+    config: PreprocessingConfig,
+    output_dir: str | None,
+    eos_token_ids: frozenset[int] | None = None,
+) -> dict[str, Any]:
+    """Stamp already prepared splits and save them through the standard dataset artifact writer."""
+    tokenizer = resolve_tokenizer(tokenizer_or_processor) if config.is_vlm else tokenizer_or_processor
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
         tokenizer_vocab_size=len(tokenizer),
