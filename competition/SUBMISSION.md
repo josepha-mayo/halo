@@ -8,19 +8,23 @@
 
 ## What changed
 
-Halo decodes a Parquet prefix during tokenizer startup and pipelines subsequent Arrow groups with packing.
+A separate Parquet reader starts during tokenizer initialization and streams ordered Arrow groups to packing workers.
 Workers share one cold Qwen3 encoder, keep native token buffers, and use stock Hugging Face for unsupported text spans.
-The standard dataset writer finalizes the artifact. The benchmark checks token IDs and packing boundaries against stock Halo.
+The publisher links the packed Arrow files into the standard dataset layout. The benchmark reads the published artifact and checks token IDs and packing boundaries against stock Halo.
 
 ## Result
 
-Benchmark pending.
+The 100,000-document preparation benchmark rose from 3,757.6 to 39,169.6 rows/s. Median scored time fell from 26.613 to 2.553 seconds, a 10.424× speedup. Three timed launches per side ran with 16 pinned CPUs on an RTX 6000 PRO host. All six produced identical ordered packed digests. Median launch-to-exit time fell from 40.8 to 16.9 seconds.
 
 ## How to reproduce
 
 ```bash
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
 ```
+
+## Builds on
+
+[Gigatoken](https://github.com/marcelroed/gigatoken), included in the stock image.
 
 ## Acknowledgment
 

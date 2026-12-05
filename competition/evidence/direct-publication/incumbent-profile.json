@@ -1,0 +1,84 @@
+{
+  "batch_digests_sha256": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee",
+  "job": {
+    "cost_estimate_usd": 0.04069923611111111,
+    "flavor": "rtx-pro-6000",
+    "id": "6b140691dccc34da9452f1dd",
+    "message": null,
+    "runtime_seconds": 53.279,
+    "stage": "COMPLETED",
+    "url": "https://huggingface.co/jobs/josephmayo/6b140691dccc34da9452f1dd"
+  },
+  "parent_spans": {
+    "assemble_shards": {
+      "cpu_seconds": 0.024231,
+      "events": 1,
+      "wall_seconds": 0.024259
+    },
+    "atomic_publish": {
+      "cpu_seconds": 0.000192,
+      "events": 1,
+      "wall_seconds": 0.000193
+    },
+    "auto_config": {
+      "cpu_seconds": 0.006644,
+      "events": 3,
+      "wall_seconds": 0.006644
+    },
+    "finalize_artifact": {
+      "cpu_seconds": 0.152419,
+      "events": 1,
+      "wall_seconds": 0.152491
+    },
+    "load_tokenizer": {
+      "cpu_seconds": 0.473269,
+      "events": 1,
+      "wall_seconds": 0.473297
+    },
+    "open_packed_shard": {
+      "cpu_seconds": 0.092647,
+      "events": 100,
+      "wall_seconds": 0.092599
+    },
+    "open_parquet": {
+      "cpu_seconds": 0.000463,
+      "events": 1,
+      "wall_seconds": 0.000462
+    },
+    "parquet_read_group": {
+      "cpu_seconds": 1.354497,
+      "events": 101,
+      "wall_seconds": 1.844653
+    },
+    "pool_fifo_wait": {
+      "cpu_seconds": 0.000671,
+      "events": 100,
+      "wall_seconds": 0.09869
+    },
+    "pool_shutdown": {
+      "cpu_seconds": 0.000332,
+      "events": 1,
+      "wall_seconds": 0.050998
+    },
+    "pool_submit": {
+      "cpu_seconds": 0.163918,
+      "events": 100,
+      "wall_seconds": 0.362963
+    },
+    "prepare_native": {
+      "cpu_seconds": 0.307768,
+      "events": 1,
+      "wall_seconds": 0.307897
+    },
+    "prepare_total": {
+      "cpu_seconds": 2.692714,
+      "events": 1,
+      "wall_seconds": 3.338494
+    },
+    "read_artifact": {
+      "cpu_seconds": 0.001961,
+      "events": 1,
+      "wall_seconds": 0.002746
+    }
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "row": "qwen3-4b-data-processing-cpu16",
+  "result": {
+    "gain": 10.424206815511166,
+    "points_measured": 1,
+    "points_outside_noise": 1,
+    "points_fit_on_head_only": [],
+    "failed": [],
+    "pass": true
+  },
+  "base_commit": "f954f04cc568610049f7ce008da531ad5d620661",
+  "head_commit": "2232ee1bc1fab44b9cc66e3bbb3ed8abdde08619",
+  "hardware": "RTX PRO 6000",
+  "pinned_cpus": 16,
+  "sides": {
+    "base": {
+      "median_scored_seconds": 26.613,
+      "median_launch_seconds": 40.8,
+      "scored_seconds_all_repeats": [
+        26.613,
+        27.581,
+        26.526
+      ],
+      "median_scored_cgroup_cpu_seconds": 306.134,
+      "rows_per_second": 3757.5620937135986
+    },
+    "head": {
+      "median_scored_seconds": 2.553,
+      "median_launch_seconds": 16.9,
+      "scored_seconds_all_repeats": [
+        2.533,
+        2.553,
+        2.609
+      ],
+      "median_scored_cgroup_cpu_seconds": 24.146,
+      "rows_per_second": 39169.60438699569,
+      "median_streaming_seconds": 2.042,
+      "serial_overhead_outside_streaming_seconds": 0.5089999999999999
+    }
+  },
+  "all_packed_digests": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee",
+  "previous_streaming_scored_seconds_separate_job": 3.335,
+  "estimated_hf_cost_usd": 0.23076625
+}

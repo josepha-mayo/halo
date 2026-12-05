@@ -1,0 +1,322 @@
+[INFO|configuration_utils.py:1035] 2026-12-05 13:30:00,698 >> loading configuration file /tmp/halo-opt.x3GfXTZE/cache/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554/config.json
+[INFO|configuration_utils.py:1109] 2026-12-05 13:30:00,701 >> Model config Qwen3Config {
+  "architectures": [
+    "Qwen3ForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 151643,
+  "dtype": "bfloat16",
+  "eos_token_id": 151645,
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 2560,
+  "initializer_range": 0.02,
+  "intermediate_size": 9728,
+  "layer_types": [
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 262144,
+  "max_window_layers": 36,
+  "model_type": "qwen3",
+  "num_attention_heads": 32,
+  "num_hidden_layers": 36,
+  "num_key_value_heads": 8,
+  "pad_token_id": null,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {
+    "rope_theta": 5000000,
+    "rope_type": "default"
+  },
+  "sliding_window": null,
+  "tie_word_embeddings": true,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "use_sliding_window": false,
+  "vocab_size": 151936
+}
+
+2026-12-05 13:30:00,708 INFO ============================================================
+2026-12-05 13:30:00,708 INFO Dataset Preprocessing (Text SFT)
+2026-12-05 13:30:00,708 INFO ============================================================
+2026-12-05 13:30:00,708 INFO Input: /tmp/halo-opt.x3GfXTZE/result/sample/base-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-05 13:30:00,708 INFO Output: /tmp/halo-opt.x3GfXTZE/result/sample/base-2/output/prepared (type: local)
+2026-12-05 13:30:00,708 INFO Model: /tmp/halo-opt.x3GfXTZE/cache/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554
+2026-12-05 13:30:00,708 INFO Max length: 4096
+2026-12-05 13:30:00,708 INFO Pack sequences: True
+2026-12-05 13:30:00,708 INFO Num shards: 1
+2026-12-05 13:30:00,708 INFO ============================================================
+2026-12-05 13:30:00,709 INFO Loading tokenizer from /tmp/halo-opt.x3GfXTZE/cache/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554
+[INFO|configuration_utils.py:1035] 2026-12-05 13:30:00,709 >> loading configuration file /tmp/halo-opt.x3GfXTZE/cache/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554/config.json
+[INFO|configuration_utils.py:1109] 2026-12-05 13:30:00,710 >> Model config Qwen3Config {
+  "architectures": [
+    "Qwen3ForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 151643,
+  "dtype": "bfloat16",
+  "eos_token_id": 151645,
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 2560,
+  "initializer_range": 0.02,
+  "intermediate_size": 9728,
+  "layer_types": [
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 262144,
+  "max_window_layers": 36,
+  "model_type": "qwen3",
+  "num_attention_heads": 32,
+  "num_hidden_layers": 36,
+  "num_key_value_heads": 8,
+  "pad_token_id": null,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {
+    "rope_theta": 5000000,
+    "rope_type": "default"
+  },
+  "sliding_window": null,
+  "tie_word_embeddings": true,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "use_sliding_window": false,
+  "vocab_size": 151936
+}
+
+2026-12-05 13:30:01,226 INFO Tokenizer vocab size: 151669
+2026-12-05 13:30:01,226 INFO Pad token: <|endoftext|>
+2026-12-05 13:30:01,226 INFO EOS token: <|im_end|>
+2026-12-05 13:30:01,226 INFO Loading dataset from /tmp/halo-opt.x3GfXTZE/result/sample/base-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+2026-12-05 13:30:01,226 INFO Loading dataset from local file: /tmp/halo-opt.x3GfXTZE/result/sample/base-2/input/HuggingFaceFW--fineweb-edu-87f09149ef47-100000.parquet
+
+
+Generating train split: 0 examples [00:00, ? examples/s][A
+
+Generating train split: 100000 examples [00:01, 66230.09 examples/s][A
+Generating train split: 100000 examples [00:01, 65490.33 examples/s]
+2026-12-05 13:30:02,860 INFO   train: 100000 examples
+2026-12-05 13:30:02,860 INFO     columns: ['id', 'text']
+2026-12-05 13:30:02,860 INFO Processing dataset into /tmp/halo-opt.x3GfXTZE/result/sample/base-2/output/prepared.halo-staging
+2026-12-05 13:30:02,861 INFO Tokenizing train split (100000 examples)...
+2026-12-05 13:30:03,206 INFO [map operation (tokenizing train)] Main (rank 0)...
+
+
+tokenizing train (num_proc=16):   0%|          | 0/100000 [00:00<?, ? examples/s][A
+
+tokenizing train (num_proc=16):   0%|          | 159/100000 [00:01<10:30, 158.28 examples/s][A
+
+tokenizing train (num_proc=16):   7%|▋         | 6977/100000 [00:02<00:22, 4057.67 examples/s][A
+
+tokenizing train (num_proc=16):  14%|█▍        | 14080/100000 [00:03<00:15, 5427.80 examples/s][A
+
+tokenizing train (num_proc=16):  20%|█▉        | 19525/100000 [00:04<00:15, 5238.26 examples/s][A
+
+tokenizing train (num_proc=16):  27%|██▋       | 26511/100000 [00:05<00:12, 5850.71 examples/s][A
+
+tokenizing train (num_proc=16):  33%|███▎      | 33107/100000 [00:06<00:10, 6095.94 examples/s][A
+
+tokenizing train (num_proc=16):  40%|███▉      | 39998/100000 [00:07<00:09, 6340.79 examples/s][A
+
+tokenizing train (num_proc=16):  47%|████▋     | 46689/100000 [00:08<00:08, 6430.86 examples/s][A
+
+tokenizing train (num_proc=16):  53%|█████▎    | 53155/100000 [00:09<00:07, 6364.53 examples/s][A
+
+tokenizing train (num_proc=16):  60%|█████▉    | 59764/100000 [00:10<00:06, 6435.40 examples/s][A
+
+tokenizing train (num_proc=16):  66%|██████▋   | 66314/100000 [00:11<00:05, 6461.89 examples/s][A
+
+tokenizing train (num_proc=16):  73%|███████▎  | 73108/100000 [00:12<00:04, 6560.64 examples/s][A
+
+tokenizing train (num_proc=16):  80%|███████▉  | 79919/100000 [00:13<00:03, 6627.99 examples/s][A
+
+tokenizing train (num_proc=16):  87%|████████▋ | 86763/100000 [00:14<00:01, 6689.38 examples/s][A
+
+tokenizing train (num_proc=16):  94%|█████████▎| 93587/100000 [00:15<00:00, 6726.48 examples/s][A
+tokenizing train (num_proc=16): 100%|██████████| 100000/100000 [00:18<00:00, 5543.48 examples/s]
+2026-12-05 13:30:22,647 INFO [map operation (tokenizing train)] Main (rank 0) completed
+2026-12-05 13:30:22,650 INFO [filter operation (filtering train)] Main (rank 0)...
+
+
+filtering train (num_proc=16):   0%|          | 0/100000 [00:00<?, ? examples/s][A
+
+filtering train (num_proc=16):  17%|█▋        | 17000/100000 [00:01<00:06, 13103.44 examples/s][A
+
+filtering train (num_proc=16):  48%|████▊     | 48000/100000 [00:02<00:02, 21864.41 examples/s][A
+
+filtering train (num_proc=16):  78%|███████▊  | 78000/100000 [00:03<00:00, 24843.14 examples/s][A
+filtering train (num_proc=16): 100%|██████████| 100000/100000 [00:04<00:00, 20927.91 examples/s]
+2026-12-05 13:30:27,451 INFO [filter operation (filtering train)] Main (rank 0) completed
+2026-12-05 13:30:27,452 INFO Filtered out 0/100000 examples (0.0%) rejected during tokenization of 'train' (rows over max_length=4096)
+2026-12-05 13:30:27,459 INFO [packing the train split] Main (rank 0)...
+
+
+packing the train split (num_proc=16):   0%|          | 0/100 [00:00<?, ? examples/s][A
+packing the train split (num_proc=16): 100%|██████████| 100/100 [00:00<00:00, 182.10 examples/s]
+2026-12-05 13:30:28,030 INFO [packing the train split] Main (rank 0) completed
+
+
+Saving the dataset (0/1 shards):   0%|          | 0/22199 [00:00<?, ? examples/s][A
+
+Saving the dataset (1/1 shards): 100%|██████████| 22199/22199 [00:00<00:00, 175780.84 examples/s][A
+Saving the dataset (1/1 shards): 100%|██████████| 22199/22199 [00:00<00:00, 175589.90 examples/s]
+2026-12-05 13:30:28,197 INFO Saved metadata to /tmp/halo-opt.x3GfXTZE/result/sample/base-2/output/prepared.halo-staging/metadata.json
+2026-12-05 13:30:28,204 INFO ============================================================
+2026-12-05 13:30:28,204 INFO Preprocessing Complete
+2026-12-05 13:30:28,204 INFO ============================================================
+2026-12-05 13:30:28,204 INFO Train examples: 22199
+2026-12-05 13:30:28,204 INFO Test examples: 0
+2026-12-05 13:30:28,204 INFO Num shards: 1
+2026-12-05 13:30:28,204 INFO Packed: True
+2026-12-05 13:30:28,204 INFO ============================================================
+2026-12-05 13:30:28,204 INFO Saved to /tmp/halo-opt.x3GfXTZE/result/sample/base-2/output/prepared
+2026-12-05 13:30:28,205 INFO Done!
+2026-12-05 13:30:29,394 INFO Loading tokenizer from /tmp/halo-opt.x3GfXTZE/cache/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554
+[INFO|configuration_utils.py:1035] 2026-12-05 13:30:29,394 >> loading configuration file /tmp/halo-opt.x3GfXTZE/cache/hub/models--Qwen--Qwen3-4B-Instruct-2507/snapshots/cdbee75f17c01a7cc42f958dc650907174af0554/config.json
+[INFO|configuration_utils.py:1109] 2026-12-05 13:30:29,396 >> Model config Qwen3Config {
+  "architectures": [
+    "Qwen3ForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 151643,
+  "dtype": "bfloat16",
+  "eos_token_id": 151645,
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 2560,
+  "initializer_range": 0.02,
+  "intermediate_size": 9728,
+  "layer_types": [
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention"
+  ],
+  "max_position_embeddings": 262144,
+  "max_window_layers": 36,
+  "model_type": "qwen3",
+  "num_attention_heads": 32,
+  "num_hidden_layers": 36,
+  "num_key_value_heads": 8,
+  "pad_token_id": null,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {
+    "rope_theta": 5000000,
+    "rope_type": "default"
+  },
+  "sliding_window": null,
+  "tie_word_embeddings": true,
+  "transformers_version": "5.24.1",
+  "use_cache": true,
+  "use_sliding_window": false,
+  "vocab_size": 151936
+}
+
+2026-12-05 13:30:29,688 INFO Tokenizer vocab size: 151669
+2026-12-05 13:30:29,688 INFO Pad token: <|endoftext|>
+2026-12-05 13:30:29,688 INFO EOS token: <|im_end|>
+[preparation] RESULT {"input_rows_per_second": 3625.68434792067, "content_sha256": "f96a80787a9fa0b95ae2d88fb1ee81558235df3e703c5043fb928f9cd61f4211", "workers": 16}
