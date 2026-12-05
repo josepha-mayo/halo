@@ -34,7 +34,7 @@ from halo.model_loading.tokenizer_backend import QwenRawTextEncoder
 logger = logging.getLogger(__name__)
 
 # Read a small prefix during startup, then decode remaining batches as workers pack.
-_READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
+_READ_BATCH_ROWS = PACK_BATCH_ROWS
 _PREFETCH_BYTES = 224 * 1024**2
 _MIN_PREFETCH_BYTES = 96 * 1024**2
 _MIN_PREFETCH_BATCHES = 6

@@ -10,7 +10,7 @@ import pytest
 from datasets import Dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, coordinated_pack
-from halo.data.preprocessed import stream_parquet
+from halo.data.preprocessed import stream_encoded_lists, stream_parquet
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits
 
@@ -109,6 +109,26 @@ def test_staged_worker_failure_reaches_coordinator(tmp_path, monkeypatch, abrupt
     message = "exited before completing" if abrupt else "Invalid test group"
     with pytest.raises(RuntimeError, match=message):
         stream_parquet._pack_staged_groups(iter((tmp_path / "input.arrow",)), _TestEncoder(), 0, 32, str(tmp_path), 2)
+
+
+def test_native_prefix_retries_when_tokens_do_not_fill_capacity():
+    calls = []
+
+    class Encoder:
+        def encode_bulk_documents(self, texts):
+            docs = list(texts)
+            calls.extend(docs)
+            return [
+                np.ones(len(text) if text.startswith(b"a") else len(text) // 100, dtype=np.uint32) for text in docs
+            ]
+
+    first, second = "az " * 1500, "bz " * 1500
+    group = pa.array(["ignored", first, second], type=pa.large_string()).slice(1)
+    fast, retried = stream_encoded_lists._encode_arrow_strings(group, Encoder(), 64)
+    assert len(calls) == 3
+    assert len(calls[0]) < len(first) and len(fast) >= 64
+    assert len(calls[1]) < len(second) and calls[2] == second.encode()
+    assert len(retried) == len(second) // 100
 
 
 def test_streaming_preserves_other_parquet_column_interpretations(tmp_path):
