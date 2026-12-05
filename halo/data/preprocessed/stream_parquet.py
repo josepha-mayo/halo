@@ -15,6 +15,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.connection import wait as wait_connections
 from pathlib import Path
 from queue import Empty, Full
+from signal import SIGKILL
 from time import perf_counter
 
 import pyarrow as pa
@@ -305,18 +306,21 @@ def _write_group(
 
 
 type PackingTask = tuple[Path | SharedText, Path]
+type PackingPipes = tuple[Connection, Connection, PackingTask]
+_PACKING_FAMILY_SIZE = 4
 
 
 def _run_packing_worker(
     worker_pipe: Connection,
-    coordinator_pipe: Connection,
+    inherited_pipes: tuple[Connection, ...],
     encoder: QwenRawTextEncoder,
     storage: mmap | None,
     eos_token_id: int,
     max_length: int,
     first: PackingTask,
 ) -> None:
-    coordinator_pipe.close()
+    for pipe in inherited_pipes:
+        pipe.close()
     _initialize_worker(encoder, None, storage)
     with worker_pipe:
         task: PackingTask | None = first
@@ -331,6 +335,59 @@ def _run_packing_worker(
             task = worker_pipe.recv()
 
 
+def _start_packing_family(
+    entries: list[PackingPipes],
+    owned: range,
+    encoder: QwenRawTextEncoder,
+    storage: mmap | None,
+    eos_token_id: int,
+    max_length: int,
+) -> None:
+    """Fork a small family in parallel with the other packing families."""
+    os.setsid()
+    for index, (parent, child, _) in enumerate(entries):
+        parent.close()
+        if index not in owned:
+            child.close()
+    context = multiprocessing.get_context("fork")
+    children = []
+    try:
+        for index in owned[1:]:
+            _, child, task = entries[index]
+            inherited = tuple(entries[sibling][1] for sibling in owned if sibling != index)
+            process = context.Process(
+                target=_run_packing_worker,
+                args=(child, inherited, encoder, storage, eos_token_id, max_length, task),
+            )
+            process.start()
+            children.append(process)
+            child.close()
+
+        _, child, task = entries[owned.start]
+        _run_packing_worker(child, (), encoder, storage, eos_token_id, max_length, task)
+    except BaseException:
+        for process in children:
+            if process.is_alive():
+                process.kill()
+        raise
+    finally:
+        for index in owned:
+            entries[index][1].close()
+        for process in children:
+            process.join()
+            process.close()
+
+
+def _stop_packing_family(process) -> None:
+    # The family calls setsid before launching any descendants. If it failed
+    # before setsid, only its root needs to be stopped.
+    try:
+        os.killpg(process.pid, SIGKILL)
+    except ProcessLookupError:
+        if process.is_alive():
+            process.kill()
+
+
 def _pack_staged_groups(
     groups: Iterator[Path | SharedText],
     encoder: QwenRawTextEncoder,
@@ -342,9 +399,10 @@ def _pack_staged_groups(
     storage: mmap | None = None,
     release: Connection | None = None,
 ) -> tuple[int, list[Path]]:
-    """Give each fork its first batch immediately, then dispatch on completion."""
+    """Start small groups of workers concurrently, then dispatch on completion."""
     context = multiprocessing.get_context("fork")
-    processes, outputs = {}, []
+    families, outputs = [], []
+    entries = []
     slots = {}
     accepted = 0
 
@@ -358,20 +416,20 @@ def _pack_staged_groups(
     try:
         for task in islice(ordered, worker_count):
             parent, child = context.Pipe()
-            process = context.Process(
-                target=_run_packing_worker,
-                args=(child, parent, encoder, storage, eos_token_id, max_length, task),
-            )
-            with child:
-                try:
-                    process.start()
-                except BaseException:
-                    parent.close()
-                    raise
-            processes[parent] = process
+            entries.append((parent, child, task))
             if isinstance(task[0], SharedText):
                 slots[parent] = task[0].slot
-        active = set(processes)
+        for start in range(0, len(entries), _PACKING_FAMILY_SIZE):
+            owned = range(start, min(start + _PACKING_FAMILY_SIZE, len(entries)))
+            process = context.Process(
+                target=_start_packing_family,
+                args=(entries, owned, encoder, storage, eos_token_id, max_length),
+            )
+            process.start()
+            families.append(process)
+        for _, child, _ in entries:
+            child.close()
+        active = {parent for parent, _, _ in entries}
         for next_task in chain(ordered, repeat(None, len(active))):
             pipe = wait_connections(active)[0]
             try:
@@ -392,13 +450,14 @@ def _pack_staged_groups(
         if isinstance(encoder, QwenRawTextEncoder):
             encoder.finish_stock_requests()
     except BaseException:
-        for process in processes.values():
-            if process.is_alive():
-                process.kill()
+        for process in families:
+            _stop_packing_family(process)
         raise
     finally:
-        for pipe, process in processes.items():
-            pipe.close()
+        for parent, child, _ in entries:
+            parent.close()
+            child.close()
+        for process in families:
             process.join()
             process.close()
     return accepted, outputs
