@@ -1,83 +1,52 @@
-# Qwen3 preparation on 16 CPUs
+# Cold Qwen3 data preparation, from 27.106 s to 1.021 s
 
-[Halo’s stock comparison](https://huggingface.co/jobs/josephmayo/6b14818adccc34da94551822) measured **35.194×** on `qwen3-4b-data-processing-cpu16`. The job used one RTX PRO 6000 host. Preparation ran on CPUs 0–15. No training ran. The measured code uses the original scheduler.
+Team lead: @josepha-mayo
 
-## Measured comparison
+We sped up Halo’s raw-text preparation for Qwen3-4B-Instruct-2507. On the official 100,000-document FineWeb-Edu row, throughput rose from **3,689.2 to 97,943.2 input rows per second**. The scored median fell from **27.106 s to 1.021 s**, a **26.548×** speedup.
 
-| Build | Scored repeat 1 | Repeat 2 | Repeat 3 | Median | Median launch to exit |
-|---|---:|---:|---:|---:|---:|
-| Stock | 28.398 s | 26.888 s | 26.600 s | 26.888 s | 41.0 s |
-| Candidate | 0.766 s | 0.746 s | 0.764 s | 0.764 s | 15.0 s |
+## Where the time went
 
-Throughput changed from 3,719.1 to 130,890.1 rows/s. The 45× target on this host is 0.5975 s, leaving a gap of 166.5 ms. The measured candidate was **the revised loader with direct native spans and the original scheduler** at `11947a0894436d0c44ffdc26c866e138eec36c57`.
+Arrow decodes independent page ranges from eligible flat Snappy text columns in parallel. A bounded producer stages the decoded groups in source order during tokenizer startup and hands them off through reusable shared Arrow buffers. Other layouts use the ordinary Parquet reader. Small groups of packing workers fork concurrently, and the coordinator assigns more input as workers finish.
 
-All eight selection launches, two discarded warm-ups and six scored repeats reproduced the same ordered digest. Each used the same 100,000 FineWeb-Edu documents and produced 22,199 rows containing 90,590,358 tokens. The official input, batch digest, cold launch and whole-launch checks all passed.
+Halo verifies the local Qwen tokenizer files and initializes Rust Gigatoken and the stock Hugging Face tokenizer concurrently. Workers reuse the native vocabulary cache. The Hugging Face fallback reads the same verified tokenizer asset bytes and reuses connections between packing batches. A Unicode guard sends text with possible added-token markers or unsupported characters to the stock tokenizer. For long documents, both paths can stop at a safe word boundary after the encoded prefix fills the sequence budget. A short prefix triggers a full encode. The publisher links the already-written files into the standard Hugging Face Datasets layout, so the packed tokens only need one serialization pass on a filesystem that supports hard links.
 
-- Packed SHA-256 `67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee`
-- Full content SHA-256 `f96a80787a9fa0b95ae2d88fb1ee81558235df3e703c5043fb928f9cd61f4211`
+## What matched
 
-## Isolating the changes
+The stock and optimized revisions ran in the same Hugging Face job with 16 pinned CPUs on an RTX PRO 6000 host. Each side ran three timed repeats and a discarded warm-up. The optimized times were **1.004 s, 1.074 s, and 1.021 s**. Median launch-to-exit time fell from **41.6 s to 15.4 s**.
 
-The same machine ran the four builds in the order shown, then in reverse. Each build adds one change to the preceding one. The two measurements help screen candidates but are too few to establish a stable ranking. The fastest new two-run median was selected for the independent comparison against stock. The control repeats do not count toward the A/B.
+Every timed launch produced exactly **22,199 packed rows and 90,590,358 tokens**. The reference driver read the saved dataset and verified the order, token IDs and document boundaries. All six timed launches shared this packed digest.
 
-| Build | First | Second | Median | Change vs preceding build | Startup | Streaming |
-|---|---:|---:|---:|---:|---:|---:|
-| Prior 34.709× build | 0.821 s | 0.815 s | 0.8180 s | — | 261.0 ms | 407.0 ms |
-| Loader only | 0.850 s | 0.757 s | 0.8035 s | -14.5 ms | 234.5 ms | 419.0 ms |
-| Add native spans | 0.808 s | 0.765 s | 0.7865 s | -17.0 ms | 237.5 ms | 393.0 ms |
-| Add worker scheduling | 0.804 s | 0.784 s | 0.7940 s | +7.5 ms | 235.5 ms | 407.0 ms |
+```text
+67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee
+```
 
-1. The control uses the measured 0.772 s revision from the prior build.
-2. The loader divides vocabulary conversion between the parent and forked workers. They inherit the tokenizer source and write ordered shards, avoiding pickling the vocabulary into and out of a process pool.
-3. The native path selects byte offsets instead of copying an entire filtered Arrow column. It continues short prefixes at a safe pretoken boundary. The separating space remains on the right, and the audited native path excludes normalization-sensitive text and added-token markers.
-4. Packing workers launch in a balanced process tree. The coordinator drains each set of completed pipes, while output paths retain input order.
+The measured scope is single-file local Parquet preparation with this tokenizer, best-fit-decreasing packing and 16 workers. The general preparation path handles other tokenizer and input configurations. [Hugging Face benchmark job](https://huggingface.co/jobs/josephmayo/6b14614a5f905d98005c389f)
 
-### Revisions
+## Rerun on stock Halo
 
-- Prior 34.709× build · `832a6a8767be959673e5c370e3b8eecfa915a719`
-- Loader only · `938af66f726cdf8e7cc79052e604f033ee670a4d`
-- Add native spans · `11947a0894436d0c44ffdc26c866e138eec36c57`
-- Add worker scheduling · `97b48db7d9dd73a603e5722d75b9b4f1a0278e39`
-
-## Time breakdown for the scored candidate
-
-- Tokenizer load to worker dispatch took 234 ms, including concurrent Parquet preparation.
-- Streaming took 381 ms. Worker dispatch through completion took 365 ms of that interval, and table assembly took 16 ms.
-- Publishing Arrow files took 6 ms. The remaining metadata and cleanup through the final preparation log took 53 ms.
-
-A median of 88 ms fell outside the interval from the first tokenizer log through the final preparation log. The intervals come from candidate launch logs. Their separate medians may not add up to the scored total. With all other intervals fixed, reaching 45× through worker time alone would require a further 45.6% reduction in dispatch through completion.
-
-## What improved
-
-On the RTX host, changing only the loader moved the startup interval by -26.5 ms and the whole preview by -14.5 ms. Adding native spans changed streaming by -26.0 ms. The new worker tree changed streaming by +14.0 ms relative to the native build. Positive values mean more time. These are observed differences across two runs per build.
-
-An independent 4-CPU local test alternated the original and revised loader, with four fresh constructions of each. It measured the interval before the native constructor and the call itself, without reading Parquet or running any packing workers. Both produced exactly the same rank file with SHA-256 `b2b1b8dfb5cc5f024bafc373121c6aba3f66f9a5a0269e243470a1de16a33186`.
-
-| Median time on the local CPU | Original | Revised |
-|---|---:|---:|
-| Vocabulary conversion | 0.392 s | 0.265 s |
-| Native constructor | 0.319 s | 0.253 s |
-| Entire loader | 0.711 s | 0.516 s |
-
-The scored candidate used a median of 7.155 CPU-seconds. Dividing by median wall time implies about 9.4 busy cores out of 16. At unchanged CPU work, 45× would require an average of 12.0 busy cores, including startup and readback. This is a scheduling estimate, and the amount of CPU work can also change.
-
-## CPU checks and cost
-
-All three new builds passed local 100,000-document content checks. The combined branch passed 51 CPU tests, including failure propagation and ordered dispatch for uneven worker groups. A separate comparison with the stock Hugging Face tokenizer matched all 280 long-document cases. The single job ran for 421.6 seconds. The estimated cost is $0.37, rounding to whole minutes at [HF's listed rate](https://huggingface.co/docs/hub/jobs-pricing).
-
-The measured revision passed 43 CPU tests. An independent comparison with the original tokenizer matched all 151,643 vocabulary entries, 151,387 merges and 13,807 edge documents. Two further mixed-language tests reused three and six shared buffers, respectively. Each matched the stock packed IDs and lengths on 9,925 accepted documents.
-
-## Repeat on stock Halo
-
-From a clean directory in `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` on a host with at least 16 available CPUs, run the commands below.
+Run from a clean checkout inside `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` on an RTX PRO 6000 node with 16 available CPUs. Use writable scratch outside the checkout. The checked-out branch supplies the candidate. The comparator exports and runs the stock base itself.
 
 ```bash
-git clone --single-branch --branch opt-hf-exact-prefix https://github.com/josepha-mayo/halo.git halo-entry
-cd halo-entry
-git checkout --detach 11947a0894436d0c44ffdc26c866e138eec36c57
-export PYTHONPATH="$PWD" HF_HUB_DISABLE_IMPLICIT_TOKEN=1
-scratch=$(mktemp -d)
-export HF_HOME="$scratch/hf"
-python scripts/benchmarks/reference/compare.py run qwen3-4b-data-processing-cpu16 --base f954f04cc568610049f7ce008da531ad5d620661 --root "$scratch/ref" --out "$scratch/ab"
-python scripts/benchmarks/reference/compare.py report "$scratch/ab"
+python scripts/benchmarks/reference/compare.py run \
+  qwen3-4b-data-processing-cpu16 \
+  --base f954f04cc568610049f7ce008da531ad5d620661 \
+  --root /scratch/reference --out /scratch/ab
+
+python scripts/benchmarks/reference/compare.py report /scratch/ab
 ```
+
+To verify either revision independently, run `python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16` from its clean checkout. Compare the reported `batch_digests_sha256` to the value above.
+
+The measured implementation is `d2b265e538a281f7380cd487998f31bd007be362`. The submission includes the raw repeat records and the exact digest. The A/B used fresh checkouts for both commits. [Public submission and stock Halo rerun steps](https://github.com/josepha-mayo/halo/blob/opt-hf-exact-prefix/competition/RERUN.md)
+
+## Models, data and reused work
+
+- Qwen3-4B-Instruct-2507 tokenizer at `cdbee75f17c01a7cc42f958dc650907174af0554`. [Qwen model revision](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/tree/cdbee75f17c01a7cc42f958dc650907174af0554)
+- FineWeb-Edu `sample-10BT` at `87f09149ef4734204d70ed1d046ddc9ca3f2b8f9`. Halo’s reference driver selects the fixed 100,000-document sample. [FineWeb-Edu revision](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/87f09149ef4734204d70ed1d046ddc9ca3f2b8f9)
+- Halo’s stock reference driver and Gigatoken 0.9.0, provided in the stock image. The measured runtime used Transformers 5.24.1, Tokenizers 0.23.1, Datasets 5.0.1 and PyArrow 24.0.0. [Halo competition branch](https://github.com/whitecircle/halo/tree/competition), [Gigatoken](https://github.com/marcelroed/gigatoken)
+
+- [Unicode character ages](https://www.unicode.org/Public/17.0.0/ucd/DerivedAge.txt) define the audited routing guard. [Unicode License](https://www.unicode.org/license.txt)
+
+## Platforms used
+
+Hugging Face Hub supplied the tokenizer and dataset. Hugging Face Jobs hosted the RTX PRO 6000 benchmarks. Codex assisted with implementation and verification. The benchmark prepares data and runs no model training.

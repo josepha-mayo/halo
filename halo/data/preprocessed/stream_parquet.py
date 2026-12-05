@@ -3,12 +3,13 @@
 import logging
 import multiprocessing
 import os
+import tempfile
 import threading
 import traceback
 from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from glob import has_magic
 from itertools import chain, islice, repeat
 from mmap import mmap
@@ -23,14 +24,21 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import xxhash
 from datasets import Dataset
-from datasets.table import MemoryMappedTable, concat_tables
+from datasets.table import InMemoryTable, MemoryMappedTable, concat_tables
 
-from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, pack_document_batch, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    PACK_BATCH_ROWS,
+    pack_document_batch,
+    resolve_map_num_proc,
+    scratch_map_directory,
+)
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.parquet_page_batches import MappedTextParquet, parallel_text_batches
-from halo.data.preprocessed.stream_encoded_lists import encode_bfd_documents, pack_arrow_bfd
+from halo.data.preprocessed.qwen_stock_worker import DeferredQwenTokenizer, start_qwen_split_tokenizers
+from halo.data.preprocessed.stream_encoded_lists import encode_arrow_documents, encode_bfd_documents, pack_arrow_bfd
 from halo.data.preprocessed.stream_parquet_buffers import (
     MAX_TEXT_SLOTS,
     TEXT_SLOT_BYTES,
@@ -41,7 +49,7 @@ from halo.data.preprocessed.stream_parquet_buffers import (
 from halo.data.sources.paths import parse_dataset_source
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.hardware import available_cpu_count
-from halo.model_loading.qwen_unicode_guard import QWEN3_UNICODE9_FALLBACK
+from halo.model_loading._native_arrow.routing import route_stock
 from halo.model_loading.tokenizer_backend import QwenRawTextEncoder
 
 logger = logging.getLogger(__name__)
@@ -58,6 +66,102 @@ worker_text: pa.ChunkedArray | None = None
 worker_storage: mmap | None = None
 
 type PackedTextInputs = tuple[list[pa.Array], Iterator[pa.Array]]
+
+
+class _FlatTextTable(InMemoryTable):
+    """Expose real footer metadata before the first read of a bounded local source.
+
+    The mapped source bytes remain owned by this table until materialization.
+    Ordinary HF operations and pickling force the same complete decode as the
+    concurrent preparation path. The result uses HF's ordinary batch index.
+    """
+
+    def __init__(self, source: pa.Buffer, schema: pa.Schema, rows: int, workers: int):
+        self._source = source
+        self._schema = schema
+        self._rows = rows
+        self._workers = workers
+
+    @property
+    def schema(self):
+        return self._schema
+
+    @property
+    def column_names(self):
+        return self._schema.names
+
+    @property
+    def num_rows(self):
+        return self._rows
+
+    def __len__(self):
+        return self._rows
+
+    def __reduce__(self):
+        return InMemoryTable, (self.table,)
+
+    def replace_schema_metadata(self, metadata=None):
+        if self._source is None:
+            return super().replace_schema_metadata(metadata)
+        return type(self)(self._source, self.schema.with_metadata(metadata), self._rows, self._workers)
+
+    def _decode(self, text_field=None, during_read=None) -> pa.Table:
+        columns = []
+        with closing(MappedTextParquet(self._source)) as parquet:
+            for name in self.column_names:
+                frames = parallel_text_batches(
+                    parquet, name, self._workers, during_read=during_read if name == text_field else None
+                )
+                if frames is None:
+                    columns.append(parquet.read(columns=[name], use_threads=False).column(name))
+                else:
+                    columns.append(pa.chunked_array(list(frames), type=pa.string()))
+        return pa.Table.from_arrays(columns, schema=self.schema)
+
+    def install(self, table: pa.Table):
+        if len(table) != self._rows or not table.schema.equals(self.schema, check_metadata=True):
+            raise ValueError("Decoded Parquet table disagrees with its original schema or row count")
+        super().__init__(table)
+        self._source = None
+
+    def __getattr__(self, name):
+        if name not in ("table", "_batches", "_offsets") or self.__dict__.get("_source") is None:
+            raise AttributeError(name)
+        self.install(self._decode())
+        return self.__dict__[name]
+
+
+def load_flat_text_parquet(path: str) -> Dataset | None:
+    """Load every column of a bounded, plain local text source directly into a regular HF Dataset."""
+    source_type, _, filename = parse_dataset_source(path)
+    source = Path(filename)
+    if source_type != "local" or source.suffix != ".parquet" or has_magic(filename) or not source.is_file():
+        return None
+    workers = min(available_cpu_count(), resolve_map_num_proc(None))
+    if workers <= 1:
+        return None
+    try:
+        parquet = MappedTextParquet(str(source))
+    except (OSError, pa.ArrowInvalid):
+        return None
+    with closing(parquet):
+        schema = parquet.schema_arrow
+        if (
+            parquet.num_row_groups != 1
+            or not parquet.metadata.num_rows
+            or schema.metadata
+            or len(set(schema.names)) != len(schema)
+            or any(field.type != pa.string() or field.metadata for field in schema)
+            or parquet.metadata.row_group(0).total_byte_size > 768 * 1024**2
+        ):
+            return None
+        # Hash the exact source bytes for the dataset fingerprint, avoiding a second
+        # serialization of the decoded table. Every feature is a plain string.
+        parquet.mapping.seek(0)
+        source_bytes = parquet.mapping.read_buffer()
+        fingerprint = xxhash.xxh3_64_hexdigest(source_bytes)
+        table = _FlatTextTable(source_bytes, schema, parquet.metadata.num_rows, workers)
+        return Dataset(table, fingerprint=fingerprint, split="train")
 
 
 def open_stream_parquet(path: str, config: PreprocessingConfig, test_size: float | None) -> pq.ParquetFile | None:
@@ -182,8 +286,24 @@ def _put_group(records, stopped, item: tuple[str, Path | SharedText | str | None
 
 
 def _route_group(group: pa.ChunkedArray) -> tuple[pa.ChunkedArray, tuple[int, ...]]:
-    stock = pc.match_substring_regex(group, QWEN3_UNICODE9_FALLBACK).to_numpy(zero_copy_only=False)
+    stock = route_stock(group)
     return group, tuple(np.flatnonzero(stock).tolist())
+
+
+def _routed_groups(
+    groups: Iterator[tuple[int, int] | pa.ChunkedArray],
+    workers: int,
+) -> Iterator[tuple[pa.ChunkedArray, tuple[int, ...]]]:
+    """Scan fallback rows concurrently while retaining source order."""
+    with ThreadPoolExecutor(max_workers=workers) as routes:
+        pending = deque()
+        for group in groups:
+            assert isinstance(group, pa.ChunkedArray)
+            pending.append(routes.submit(_route_group, group))
+            if len(pending) == 2 * workers:
+                yield pending.popleft().result()
+        for result in pending:
+            yield result.result()
 
 
 def _stage_parquet_inputs(
@@ -198,57 +318,25 @@ def _stage_parquet_inputs(
 ) -> None:
     """Decode Arrow outside the tokenizer's interpreter and stage source-order packing groups."""
     free = list(range(slot_count))
-
-    def stage(group: pa.ChunkedArray, index: int, slot: int) -> Path | SharedText:
-        # The thread owns this slot until its result is handed to the consumer.
-        # Arrow scans and NumPy copies release the GIL. The reader can decode
-        # the next window during both operations.
-        _, stock_rows = _route_group(group)
-        shared = share_text(group, storage, slot, stock_rows)
-        if shared is not None:
-            return shared
-        path = Path(scratch) / f"text-{index:06d}.arrow"
-        _stage_group(group, path)
-        return path
-
-    pending = deque()
-
-    def publish() -> bool:
-        slot, task = pending.popleft()
-        payload = task.result()
-        if isinstance(payload, Path):
-            free.append(slot)
-        return _put_group(records, stopped, ("group", payload))
-
     try:
         prefix = pa.chunked_array([], type=parquet.schema_arrow.field(text_column).type)
         groups = _ordered_groups(
             prefix, _accepted_batches(parquet, text_column, page_workers=min(4, available_cpu_count()))
         )
-        workers = max(1, min(8, available_cpu_count() // 2))
-        with closing(groups), ThreadPoolExecutor(max_workers=workers) as pool:
-            for index, group in enumerate(groups):
-                assert isinstance(group, pa.ChunkedArray)
+        with closing(groups), closing(_routed_groups(groups, min(4, available_cpu_count()))) as routed:
+            for index, (group, stock_rows) in enumerate(routed):
                 if stopped.is_set():
                     return
                 while released.poll():
                     free.append(released.recv())
-                # Drain outstanding results before waiting for a returned slot.
-                # This bounds memory even when downstream workers are slower.
-                while not free:
-                    if pending:
-                        if not publish():
-                            return
-                    elif released.poll(0.05):
-                        free.append(released.recv())
-                    elif stopped.is_set():
-                        return
-                slot = free.pop()
-                pending.append((slot, pool.submit(stage, group, index, slot)))
-                if (len(pending) >= workers * 2 or pending[0][1].done()) and not publish():
-                    return
-            while pending:
-                if not publish():
+                shared = share_text(group, storage, free[-1], stock_rows) if free else None
+                if shared is not None:
+                    free.pop()
+                    payload = shared
+                else:
+                    payload = Path(scratch) / f"text-{index:06d}.arrow"
+                    _stage_group(group, payload)
+                if not _put_group(records, stopped, ("group", payload)):
                     return
         _put_group(records, stopped, ("done", None))
     except Exception:
@@ -287,9 +375,9 @@ def stage_parquet_inputs(
     context = multiprocessing.get_context("fork")
     workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
     # Read ahead while the tokenizers compile and the packing processes start.
-    slot_count = min(MAX_TEXT_SLOTS, 8 * workers)
-    records = context.Queue(maxsize=slot_count)
+    records = context.Queue(maxsize=4 * workers)
     stopped = context.Event()
+    slot_count = min(MAX_TEXT_SLOTS, 4 * workers)
     released, release = context.Pipe(duplex=False)
     with released, release, mmap(-1, slot_count * TEXT_SLOT_BYTES) as storage:
         process = context.Process(
@@ -321,7 +409,7 @@ def _initialize_worker(
 
 
 def _write_group(
-    group: Path | tuple[int, int] | SharedText, eos_token_id: int, max_length: int, output_path: Path
+    group: Path | tuple[int, int] | SharedText, eos_token_id: int, max_length: int | None, output_path: Path
 ) -> int:
     assert worker_encoder is not None
     if isinstance(group, tuple):
@@ -334,7 +422,18 @@ def _write_group(
         with pa.memory_map(str(group)) as source, pa.ipc.open_stream(source) as reader:
             text = reader.read_all().column(0)
         group.unlink()
-    if isinstance(worker_encoder, QwenRawTextEncoder) and max_length <= 65536:
+    if max_length is None:
+        array = text.chunk(0) if text.num_chunks == 1 else text.combine_chunks()
+        if isinstance(group, SharedText):
+            # The staging reader has already filtered and classified these rows.
+            stock_positions = group.stock_rows
+        else:
+            keep = pc.not_equal(array, "")
+            if array.null_count or not pc.all(keep).as_py():
+                array = pc.filter(array, keep)
+            stock_positions = None
+        packed = encode_arrow_documents(array, worker_encoder, eos_token_id, None, stock_positions=stock_positions)
+    elif isinstance(worker_encoder, QwenRawTextEncoder) and max_length <= 65536:
         array = text.chunk(0) if text.num_chunks == 1 else text.combine_chunks()
         stock_positions = group.stock_rows if isinstance(group, SharedText) else None
         packed = pack_arrow_bfd(array, worker_encoder, eos_token_id, max_length, stock_positions=stock_positions)
@@ -343,10 +442,10 @@ def _write_group(
         packed = pack_document_batch(pa.table({"input_ids": tokens}), max_length, "bfd")
     with pa.ipc.new_stream(output_path, packed.schema) as writer:
         writer.write_table(packed)
-    return len(text)
+    return len(packed) if max_length is None else len(text)
 
 
-type PackingTask = tuple[Path | SharedText, Path]
+type PackingTask = tuple[Path | SharedText | tuple[int, int], Path]
 type PackingPipes = tuple[Connection, Connection, PackingTask]
 _PACKING_FAMILY_SIZE = 4
 
@@ -356,13 +455,14 @@ def _run_packing_worker(
     inherited_pipes: tuple[Connection, ...],
     encoder: QwenRawTextEncoder,
     storage: mmap | None,
+    shared_text: pa.ChunkedArray | None,
     eos_token_id: int,
-    max_length: int,
+    max_length: int | None,
     first: PackingTask,
 ) -> None:
     for pipe in inherited_pipes:
         pipe.close()
-    _initialize_worker(encoder, None, storage)
+    _initialize_worker(encoder, shared_text, storage)
     with worker_pipe:
         task: PackingTask | None = first
         while task is not None:
@@ -381,8 +481,9 @@ def _start_packing_family(
     owned: range,
     encoder: QwenRawTextEncoder,
     storage: mmap | None,
+    shared_text: pa.ChunkedArray | None,
     eos_token_id: int,
-    max_length: int,
+    max_length: int | None,
 ) -> None:
     """Fork a small family in parallel with the other packing families."""
     os.setsid()
@@ -398,14 +499,14 @@ def _start_packing_family(
             inherited = tuple(entries[sibling][1] for sibling in owned if sibling != index)
             process = context.Process(
                 target=_run_packing_worker,
-                args=(child, inherited, encoder, storage, eos_token_id, max_length, task),
+                args=(child, inherited, encoder, storage, shared_text, eos_token_id, max_length, task),
             )
             process.start()
             children.append(process)
             child.close()
 
         _, child, task = entries[owned.start]
-        _run_packing_worker(child, (), encoder, storage, eos_token_id, max_length, task)
+        _run_packing_worker(child, (), encoder, storage, shared_text, eos_token_id, max_length, task)
     except BaseException:
         for process in children:
             if process.is_alive():
@@ -430,14 +531,15 @@ def _stop_packing_family(process) -> None:
 
 
 def _pack_staged_groups(
-    groups: Iterator[Path | SharedText],
+    groups: Iterator[Path | SharedText | tuple[int, int]],
     encoder: QwenRawTextEncoder,
     eos_token_id: int,
-    max_length: int,
+    max_length: int | None,
     scratch: str,
     worker_count: int,
     *,
     storage: mmap | None = None,
+    shared_text: pa.ChunkedArray | None = None,
     release: Connection | None = None,
 ) -> tuple[int, list[Path]]:
     """Start small groups of workers concurrently, then dispatch on completion."""
@@ -466,7 +568,7 @@ def _pack_staged_groups(
             owned = range(start, len(entries))
             process = context.Process(
                 target=_start_packing_family,
-                args=(entries, owned, encoder, storage, eos_token_id, max_length),
+                args=(entries, owned, encoder, storage, shared_text, eos_token_id, max_length),
             )
             process.start()
             families.append(process)
@@ -506,6 +608,73 @@ def _pack_staged_groups(
     return accepted, outputs
 
 
+def tokenize_arrow_text(
+    dataset: Dataset, encoder: QwenRawTextEncoder | DeferredQwenTokenizer, config: PreprocessingConfig
+) -> Dataset | None:
+    """Map physical Arrow rows into untruncated token lists in the offline bake's scratch scope."""
+    scratch = scratch_map_directory()
+    workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
+    if (
+        scratch is None
+        or workers <= 1
+        or not config.pack_sequences
+        or not config.append_eos
+        or dataset._indices is not None
+        or dataset.format["type"] is not None
+        or dataset.format["columns"] != dataset.column_names
+        or config.text_field not in dataset.column_names
+        or not len(dataset)
+        or threading.current_thread() is not threading.main_thread()
+        or "fork" not in multiprocessing.get_all_start_methods()
+        or multiprocessing.get_start_method(allow_none=True) not in (None, "fork")
+    ):
+        return None
+    source = dataset.data
+    if source.schema.field(config.text_field).type not in (pa.string(), pa.large_string()):
+        return None
+    workers = min(workers, (len(dataset) + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS)
+    staging = tempfile.mkdtemp(prefix="tokenized-", dir=scratch)
+    with ExitStack() as stack:
+        staged = None
+        if type(encoder) is DeferredQwenTokenizer:
+            if encoder._asset is None:
+                return None
+            if isinstance(source, _FlatTextTable) and source._source is not None:
+                parquet = stack.enter_context(closing(MappedTextParquet(source._source)))
+                staged = stack.enter_context(stage_parquet_inputs(parquet, config, staging))
+            encoder, metadata = stack.enter_context(start_qwen_split_tokenizers(encoder._asset, defer_native=True))
+            eos_id = metadata.eos_token_id
+        else:
+            eos_id = encoder.hf_tokenizer.eos_token_id
+            if eos_id is None:
+                return None
+        if staged is not None:
+            encoder.prepare_for_fork()
+            workers = min(workers, MAX_TEXT_SLOTS - 1)
+            _, outputs = _pack_staged_groups(
+                staged.groups,
+                encoder,
+                eos_id,
+                None,
+                staging,
+                workers,
+                storage=staged.storage,
+                release=staged.release,
+            )
+            if not outputs:
+                return None
+        else:
+            if isinstance(source, _FlatTextTable) and source._source is not None:
+                source.install(source._decode(config.text_field, encoder.prepare_for_fork))
+            encoder.prepare_for_fork()
+            text = source.column(config.text_field)
+            groups = (
+                (start, min(PACK_BATCH_ROWS, len(text) - start)) for start in range(0, len(text), PACK_BATCH_ROWS)
+            )
+            _, outputs = _pack_staged_groups(groups, encoder, eos_id, None, staging, workers, shared_text=text)
+    return Dataset(concat_tables([MemoryMappedTable.from_file(str(p)) for p in outputs]))
+
+
 def stream_packed_text(
     parquet: pq.ParquetFile,
     encoder: QwenRawTextEncoder,
@@ -535,10 +704,6 @@ def stream_packed_text(
         shared_text = None
     max_groups = (rows + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
     workers = min(max_workers, max_groups)
-    if staged_inputs is not None:
-        # Dispatch reads one task ahead of the active workers. Reserve a
-        # slot for it even on hosts with more CPUs than shared buffers.
-        workers = min(workers, MAX_TEXT_SLOTS - 1)
     logger.info("Streaming %d Parquet documents through %d ordered packing workers", rows, workers)
     if staged_inputs is not None:
         logger.info("Parquet reader process feeds ordered Arrow groups to packing workers in shared buffers")

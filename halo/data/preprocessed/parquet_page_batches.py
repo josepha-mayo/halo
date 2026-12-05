@@ -1,10 +1,11 @@
 """Parallel decoding of independent windows of a flat Parquet text column."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from struct import pack
+from threading import Event
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -20,7 +21,7 @@ class MappedTextParquet(pq.ParquetFile):
     """Retain the mapping used to read the original footer and pages."""
 
     def __init__(self, path):
-        self.mapping = pa.memory_map(path)
+        self.mapping = pa.BufferReader(path) if isinstance(path, pa.Buffer) else pa.memory_map(path)
         try:
             super().__init__(self.mapping, pre_buffer=False)
         except BaseException:
@@ -166,7 +167,7 @@ def _page_plan(view, column, wanted_rows=6000):
     return dictionary, frames
 
 
-def _decode_frame(pages, *, source, column, nullable, dictionary):
+def _decode_frame(pages, *, source, column, nullable, dictionary, reading=None):
     if dictionary is not None and not any(p.encoding in (2, 8) for p in pages):
         dictionary = None
     dict_size = dictionary.end - dictionary.offset if dictionary else 0
@@ -207,14 +208,29 @@ def _decode_frame(pages, *, source, column, nullable, dictionary):
     )
     slices += [source[pages[0].offset : pages[-1].end], footer, pack("<I", len(footer)), b"PAR1"]
     with pa.BufferReader(b"".join(slices)) as reader, pq.ParquetFile(reader) as pqf:
+        if reading is not None:
+            reading.set()
         result = pqf.read(use_threads=False).column(0)
         return result.chunk(0) if result.num_chunks == 1 else result.combine_chunks()
 
 
-def _decode_windows(view, column, nullable, dictionary, frames, workers) -> Iterator[pa.Array]:
+def _decode_windows(view, column, nullable, dictionary, frames, workers, during_read=None) -> Iterator[pa.Array]:
     decode = partial(_decode_frame, source=view, column=column, nullable=nullable, dictionary=dictionary)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = {i: pool.submit(decode, frame) for i, frame in enumerate(frames[:workers])}
+        if during_read is not None:
+            # Every independent native read releases the GIL. Start them all
+            # before the callback enters an encoder constructor that holds it.
+            signals = [Event() for _ in frames]
+            pending = {}
+            for i, frame in enumerate(frames):
+                task = pool.submit(decode, frame, reading=signals[i])
+                task.add_done_callback(lambda _, event=signals[i]: event.set())
+                pending[i] = task
+            for signal in signals:
+                signal.wait()
+            during_read()
+        else:
+            pending = {i: pool.submit(decode, frame) for i, frame in enumerate(frames[:workers])}
         for i in range(len(frames)):
             result = pending.pop(i).result()
             if i + workers < len(frames):
@@ -222,7 +238,9 @@ def _decode_windows(view, column, nullable, dictionary, frames, workers) -> Iter
             yield result
 
 
-def parallel_text_batches(parquet: pq.ParquetFile, name: str, workers: int) -> Iterator[pa.Array] | None:
+def parallel_text_batches(
+    parquet: pq.ParquetFile, name: str, workers: int, *, during_read: Callable[[], None] | None = None
+) -> Iterator[pa.Array] | None:
     """Return ordered independent ranges for a flat Snappy column when its pages permit it."""
     if not isinstance(parquet, MappedTextParquet) or parquet.num_row_groups != 1 or workers < 2:
         return None
@@ -247,9 +265,10 @@ def parallel_text_batches(parquet: pq.ParquetFile, name: str, workers: int) -> I
     parquet.mapping.seek(0)
     view = memoryview(parquet.mapping.read_buffer()).cast("B")
     try:
-        dictionary, frames = _page_plan(view, column, wanted_rows=4000)
+        wanted_rows = (group.num_rows + workers - 1) // workers if during_read is not None else 4000
+        dictionary, frames = _page_plan(view, column, wanted_rows=wanted_rows)
     except (IndexError, KeyError, ValueError):
         return None
     if len(frames) < 2:
         return None
-    return _decode_windows(view, column, spec.max_definition_level == 1, dictionary, frames, workers)
+    return _decode_windows(view, column, spec.max_definition_level == 1, dictionary, frames, workers, during_read)

@@ -22,8 +22,13 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits, preprocess_dataset
-from halo.data.preprocessed.qwen_stock_worker import start_qwen_split_tokenizers
-from halo.data.preprocessed.stream_parquet import open_stream_parquet, stage_parquet_inputs, stream_packed_text
+from halo.data.preprocessed.qwen_stock_worker import DeferredQwenTokenizer, start_qwen_split_tokenizers
+from halo.data.preprocessed.stream_parquet import (
+    load_flat_text_parquet,
+    open_stream_parquet,
+    stage_parquet_inputs,
+    stream_packed_text,
+)
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
@@ -90,7 +95,23 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    asset = None
+    if (
+        sys.platform == "linux"
+        and config.mode == "text"
+        and config.pack_sequences
+        and config.append_eos
+        and not config.trust_remote_code
+        and config.tokenizer_backend == "hf"
+        and not any((config.pad_token, config.eos_token, config.bos_token, config.chat_template))
+    ):
+        asset = read_local_qwen_tokenizer_files(config.model_name_or_path)
+    if asset is not None:
+        tokenizer = DeferredQwenTokenizer(asset)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
@@ -118,7 +139,9 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    dataset = load_flat_text_parquet(args.input) if not args.test_size else None
+    if dataset is None:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:

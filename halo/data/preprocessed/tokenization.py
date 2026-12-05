@@ -25,6 +25,8 @@ from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_r
 from halo.data.pipeline.text_rows import build_chat_row_processor, text_render_kwargs, tokenize_text_batch
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.qwen_stock_worker import DeferredQwenTokenizer
+from halo.data.preprocessed.stream_parquet import tokenize_arrow_text
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -173,35 +175,40 @@ def _tokenize_text_dataset(
     dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
 ) -> Dataset:
     """Drop rejected documents in the write pass, before Arrow stores either list column."""
-    batch_encode = (
-        config.tokenizer_backend == "hf"
-        and not config.trust_remote_code
-        and isinstance(tokenizer, PreTrainedTokenizerFast)
-        and tokenizer.is_fast
-    )
-    raw_encoder = resolve_qwen_raw_text_encoder(tokenizer) if batch_encode else None
-    if raw_encoder is not None:
-        logger.info("Using accelerated Rust encoding for compatible Qwen3 raw documents.")
-    tokenized = coordinated_map(
-        dataset,
-        functools.partial(
-            tokenize_text_batch,
-            tokenizer=tokenizer,
-            max_length=config.max_length,
-            text_field=config.text_field,
-            append_eos=config.append_eos,
-            truncate=not config.pack_sequences,
-            batch_encode=batch_encode,
-            raw_encoder=raw_encoder,
-        ),
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        batched=True,
-        batch_size=_TEXT_BATCH_ROWS,
-        remove_columns=list(dataset.column_names),
-        features=_TEXT_OUTPUT_FEATURES,
-        cache_key_extras={"raw_text_encoder": raw_encoder.cache_key} if raw_encoder is not None else None,
-    )
+    tokenized = None
+    allow_hf = config.tokenizer_backend == "hf" and not config.trust_remote_code
+    if type(tokenizer) is DeferredQwenTokenizer:
+        if allow_hf:
+            tokenized = tokenize_arrow_text(dataset, tokenizer, config)
+        if tokenized is None:
+            tokenizer = tokenizer.materialize()
+    if tokenized is None:
+        batch_encode = allow_hf and isinstance(tokenizer, PreTrainedTokenizerFast) and tokenizer.is_fast
+        raw_encoder = resolve_qwen_raw_text_encoder(tokenizer) if batch_encode else None
+        if raw_encoder is not None:
+            logger.info("Using accelerated Rust encoding for compatible Qwen3 raw documents.")
+            tokenized = tokenize_arrow_text(dataset, raw_encoder, config)
+    if tokenized is None:
+        tokenized = coordinated_map(
+            dataset,
+            functools.partial(
+                tokenize_text_batch,
+                tokenizer=tokenizer,
+                max_length=config.max_length,
+                text_field=config.text_field,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+                batch_encode=batch_encode,
+                raw_encoder=raw_encoder,
+            ),
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            batched=True,
+            batch_size=_TEXT_BATCH_ROWS,
+            remove_columns=list(dataset.column_names),
+            features=_TEXT_OUTPUT_FEATURES,
+            cache_key_extras={"raw_text_encoder": raw_encoder.cache_key} if raw_encoder is not None else None,
+        )
     _check_rejected_rows(
         len(dataset),
         len(tokenized),

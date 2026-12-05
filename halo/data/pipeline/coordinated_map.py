@@ -109,6 +109,11 @@ def datasets_cache_dir() -> str:
     return os.environ.get("HF_DATASETS_CACHE") or str(datasets.config.HF_DATASETS_CACHE)
 
 
+def scratch_map_directory() -> str | None:
+    """Return the scope for ephemeral maps, or None when normal cache coordination applies."""
+    return _scratch_cache_dir
+
+
 def ensure_cache_dir() -> str:
     """COLLECTIVE: :func:`datasets_cache_dir` (inside :func:`scratch_dataset_maps`, its staging dir), so a read-only or
     full volume raises on every rank."""

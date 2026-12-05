@@ -1,0 +1,266 @@
+//! Direct Arrow buffer entry point used by Halo's audited Qwen raw-text path.
+
+use crate::bpe::{ByteRemapping, Tokenizer};
+use crate::pretokenize::{Pretoken, PretokenizerType, SpanIter};
+use crate::token::TokenId;
+use eyre::{Result, ensure};
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadwriteArray1};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
+use rustc_hash::FxHashMap;
+use serde::Deserialize;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+struct File {
+    model: ByteLevelModel,
+}
+
+#[derive(Deserialize)]
+struct ByteLevelModel {
+    vocab: FxHashMap<String, u32>,
+    merges: Vec<[String; 2]>,
+}
+
+fn byte_alphabet() -> [u8; 324] {
+    let mut inverse = [0; 324];
+    let mut extended = 256;
+    for b in 0..=u8::MAX {
+        let i = if matches!(b, 33..=126 | 161..=172 | 174..=255) {
+            usize::from(b)
+        } else {
+            let i = extended;
+            extended += 1;
+            i
+        };
+        inverse[i] = b;
+    }
+    inverse
+}
+
+fn parse_model(source: &[u8], parallel: bool) -> Result<ByteLevelModel> {
+    if parallel {
+        use memchr::memmem::{find, rfind};
+        let vocab_pattern = b"\"vocab\": ";
+        let merge_pattern = b",\n    \"merges\": ";
+        if let (Some(vocab), Some(merges), Some(end)) = (
+            find(source, vocab_pattern), find(source, merge_pattern), rfind(source, b"\n  }"),
+        ) {
+            let vocab_start = vocab + vocab_pattern.len();
+            let merge_start = merges + merge_pattern.len();
+            if vocab_start < merges && merge_start < end {
+                return std::thread::scope(|scope| {
+                    let merge_thread = scope.spawn(|| sonic_rs::from_slice(&source[merge_start..end]));
+                    let vocab = sonic_rs::from_slice(&source[vocab_start..merges])?;
+                    let merges = merge_thread.join().expect("merge JSON thread")?;
+                    Ok(ByteLevelModel { vocab, merges })
+                });
+            }
+        }
+    }
+    Ok(sonic_rs::from_slice::<File>(source)?.model)
+}
+
+fn load_raw_qwen(source: &[u8], audited_reachable: bool, parallel: bool) -> Result<Tokenizer> {
+    // Halo enables this backend only after verifying the full asset hash.
+    // Use the explicit merge pairs rather than reconstructing them by
+    // running BPE at every rank. IDs 0..255 are the underlying byte tokens.
+    let model = parse_model(source, parallel)?;
+    ensure!(model.vocab.len() == 256 + model.merges.len(), "unexpected vocabulary and merge counts");
+    let inverse = byte_alphabet();
+    let mut bytes = vec![Vec::new(); model.vocab.len()];
+    for (key, id) in &model.vocab {
+        let id = *id as usize;
+        ensure!(id < bytes.len() && bytes[id].is_empty() && !key.is_empty(), "invalid token id");
+        for c in key.chars() {
+            let byte = inverse.get(c as usize).ok_or_else(|| eyre::eyre!("invalid byte alphabet"))?;
+            bytes[id].push(*byte);
+        }
+    }
+    let mut merges = FxHashMap::with_capacity_and_hasher(model.merges.len(), Default::default());
+    for (rank, [left, right]) in model.merges.iter().enumerate() {
+        let id = rank + 256;
+        let a = model.vocab.get(left).copied().ok_or_else(|| eyre::eyre!("unknown left merge token"))?;
+        let b = model.vocab.get(right).copied().ok_or_else(|| eyre::eyre!("unknown right merge token"))?;
+        let first = &bytes[a as usize];
+        let second = &bytes[b as usize];
+        ensure!(a < id as u32 && b < id as u32 && bytes[id].starts_with(first) && &bytes[id][first.len()..] == second, "invalid merge order");
+        ensure!(merges.insert((TokenId(a), TokenId(b)), TokenId(id as u32)).is_none(), "duplicate merge");
+    }
+    let vocab: Vec<Arc<[u8]>> = bytes.into_iter().map(Arc::from).collect();
+    let mut tokenizer = Tokenizer::from_halo_tables(merges, vocab, audited_reachable, parallel)?;
+    tokenizer.set_pretokenizer_type(PretokenizerType::Qwen2);
+    Ok(tokenizer)
+}
+
+#[pyclass]
+struct ArrowTokenizer {
+    tokenizer: Tokenizer,
+}
+
+#[pymethods]
+impl ArrowTokenizer {
+    #[new]
+    #[pyo3(signature=(source, audited_reachable=false, parallel=false))]
+    fn new(source: &[u8], audited_reachable: bool, parallel: bool) -> PyResult<Self> {
+        Ok(Self { tokenizer: load_raw_qwen(source, audited_reachable, parallel).map_err(|error| PyValueError::new_err(error.to_string()))? })
+    }
+
+    fn seed_equivalent(&self) -> bool {
+        self.tokenizer.halo_first_rank_seed_equivalent()
+    }
+
+    fn encode<'py>(&mut self, py: Python<'py>, text: &[u8]) -> Bound<'py, PyArray1<u32>> {
+        let mut ids = Vec::new();
+        self.tokenizer.encode_halo_qwen_prefix(text, &mut ids, usize::MAX);
+        ids.into_pyarray(py)
+    }
+
+    #[pyo3(signature = (text, offsets, selected, limit, /))]
+    fn encode_arrow<'py>(
+        &mut self,
+        py: Python<'py>,
+        text: PyReadonlyArray1<'py, u8>,
+        offsets: PyReadonlyArray1<'py, i64>,
+        selected: Option<PyReadonlyArray1<'py, i64>>,
+        limit: Option<usize>,
+    ) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<u32>>)> {
+        let text = text.as_slice()?;
+        let offsets = offsets.as_slice()?;
+        let selected = selected.as_ref().map(|values| values.as_slice()).transpose()?;
+        let count = selected.map_or(offsets.len().saturating_sub(1), |rows| rows.len());
+        let mut result_offsets = Vec::with_capacity(count + 1);
+        result_offsets.push(0);
+        let mut ids = Vec::new();
+        for i in 0..count {
+            let row = selected.map_or(i, |rows| rows[i] as usize);
+            let [left, right] = *offsets
+                .get(row..)
+                .and_then(|remaining| remaining.first_chunk::<2>())
+                .ok_or_else(|| PyValueError::new_err("Arrow row is outside the offsets"))?;
+            let doc = text
+                .get(left as usize..right as usize)
+                .ok_or_else(|| PyValueError::new_err("Arrow text span is outside the buffer"))?;
+            self.tokenizer.encode_halo_qwen_prefix(doc, &mut ids, limit.unwrap_or(usize::MAX));
+            result_offsets.push(ids.len() as i64);
+        }
+        Ok((result_offsets.into_pyarray(py), ids.into_pyarray(py)))
+    }
+    /// Run the existing BPE merges over pieces produced by the stock HF pretokenizer.
+    fn encode_pieces<'py>(
+        &mut self,
+        py: Python<'py>,
+        pieces: Vec<PyBackedBytes>,
+    ) -> Bound<'py, PyArray1<u32>> {
+        let spans = SpanIter(
+            pieces.iter().map(|piece| piece.as_ref()).filter(|piece| !piece.is_empty()).map(Pretoken)
+        );
+        let mut ids = Vec::new();
+        self.tokenizer.memoized_encode_flat(spans, &mut ids);
+        ids.into_pyarray(py)
+    }
+
+    /// Stable best-fit-decreasing layout with FIFO bins for equal free capacities.
+    #[staticmethod]
+    fn layout<'py>(
+        py: Python<'py>,
+        input: PyReadonlyArray1<'py, i32>,
+        capacity: i32,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<i32>>,
+    )> {
+        let lengths = input.as_slice()?;
+        if capacity < 1 || lengths.len() > i32::MAX as usize || lengths.iter().any(|&n| n < 0 || n > capacity) {
+            return Err(PyValueError::new_err("invalid document length or packing capacity"));
+        }
+        let mut documents: Vec<usize> = (0..lengths.len()).collect();
+        documents.sort_by_key(|&doc| std::cmp::Reverse(lengths[doc]));
+        // Each bin links documents in insertion order. This avoids a heap
+        // allocation for each small bin in the encoded group.
+        let mut bins: Vec<(usize, usize)> = Vec::new();
+        let mut next = vec![usize::MAX; lengths.len()];
+        let mut open: BTreeMap<i32, VecDeque<usize>> = BTreeMap::new();
+        for doc in documents {
+            let width = lengths[doc];
+            let fitting = open.range(width..).next().map(|(&space, _)| space);
+            let (space, bin) = match fitting {
+                Some(space) => {
+                    let queue = open.get_mut(&space).expect("fitting bin exists");
+                    let bin = queue.pop_front().expect("open bin queue is nonempty");
+                    if queue.is_empty() {
+                        open.remove(&space);
+                    }
+                    let tail = &mut bins[bin].1;
+                    next[*tail] = doc;
+                    *tail = doc;
+                    (space, bin)
+                }
+                None => {
+                    let bin = bins.len();
+                    bins.push((doc, doc));
+                    (capacity, bin)
+                }
+            };
+            let remaining = space - width;
+            if remaining > 0 && remaining < capacity {
+                open.entry(remaining).or_default().push_back(bin);
+            }
+        }
+        let mut ordered = Vec::with_capacity(lengths.len());
+        let mut row_lengths = Vec::with_capacity(lengths.len());
+        let mut row_offsets = Vec::with_capacity(lengths.len() + 1);
+        let mut bin_offsets = Vec::with_capacity(bins.len() + 1);
+        row_offsets.push(0i32);
+        bin_offsets.push(0i32);
+        let mut cursor = 0i32;
+        for (mut doc, _) in bins {
+            while doc != usize::MAX {
+                let width = lengths[doc];
+                cursor = cursor.checked_add(width)
+                    .ok_or_else(|| PyValueError::new_err("packed group exceeds 32-bit Arrow offsets"))?;
+                ordered.push(doc as i64);
+                row_lengths.push(width);
+                row_offsets.push(cursor);
+                doc = next[doc];
+            }
+            bin_offsets.push(ordered.len() as i32);
+        }
+        Ok((ordered.into_pyarray(py), row_lengths.into_pyarray(py), row_offsets.into_pyarray(py), bin_offsets.into_pyarray(py)))
+    }
+
+    /// Scatter flat IDs into the final independently computed packing order.
+    fn scatter<'py>(
+        &self,
+        offsets: PyReadonlyArray1<'py, i64>,
+        ids: PyReadonlyArray1<'py, u32>,
+        starts: PyReadonlyArray1<'py, i32>,
+        mut output: PyReadwriteArray1<'py, u32>,
+    ) -> PyResult<()> {
+        let offsets = offsets.as_slice()?;
+        let ids = ids.as_slice()?;
+        let starts = starts.as_slice()?;
+        let output = output.as_slice_mut()?;
+        if offsets.len() != starts.len() + 1 {
+            return Err(PyValueError::new_err("offset and destination counts differ"));
+        }
+        for (&start, window) in starts.iter().zip(offsets.windows(2)) {
+            let source = ids.get(window[0] as usize..window[1] as usize)
+                .ok_or_else(|| PyValueError::new_err("invalid source offsets"))?;
+            let start = start as usize;
+            let target = output.get_mut(start..start.saturating_add(source.len()))
+                .ok_or_else(|| PyValueError::new_err("invalid destination offset"))?;
+            target.copy_from_slice(source);
+        }
+        Ok(())
+    }
+
+}
+
+#[pymodule]
+fn _halo_gigatoken(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ArrowTokenizer>()?;
+    Ok(())
+}

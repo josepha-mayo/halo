@@ -10,7 +10,7 @@ import numpy as np
 import pyarrow as pa
 
 TEXT_SLOT_BYTES = 12 * 1024**2
-MAX_TEXT_SLOTS = 128
+MAX_TEXT_SLOTS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +58,7 @@ def share_text(
     start = slot * TEXT_SLOT_BYTES
     data_start = start + offsets_bytes
     output = np.frombuffer(storage, dtype=dtype, count=len(group) + 1, offset=start)
-    view = np.frombuffer(storage, dtype=np.uint8)
+    view = memoryview(storage)
     byte_cursor, row_cursor = 0, 0
     for chunk in group.chunks:
         if not len(chunk):
@@ -70,10 +70,7 @@ def share_text(
         next_row = row_cursor + len(chunk)
         np.subtract(index[:-1], first - byte_cursor, out=output[row_cursor:next_row])
         next_byte = byte_cursor + last - first
-        np.copyto(
-            view[data_start + byte_cursor : data_start + next_byte],
-            np.frombuffer(data, dtype=np.uint8, count=last - first, offset=first),
-        )
+        view[data_start + byte_cursor : data_start + next_byte] = memoryview(data).cast("B")[first:last]
         byte_cursor, row_cursor = next_byte, next_row
     assert byte_cursor <= data_bytes
     output[-1] = byte_cursor

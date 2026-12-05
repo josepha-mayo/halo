@@ -8,14 +8,24 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from multiprocessing.connection import Client, Connection, Listener
 from pathlib import Path
 from threading import BoundedSemaphore
 
+from transformers import Qwen2Tokenizer
+
+from halo.data.preprocessed.qwen_pretokenizer import QwenPretokenizerFallback
 from halo.hardware import available_cpu_count
-from halo.model_loading.qwen_rank_loader import load_qwen_ranks
+from halo.model_loading._native_arrow import ArrowTokenizer
 from halo.model_loading.qwen_unicode_guard import QWEN3_ADDED_TOKEN_PREFIX
-from halo.model_loading.tokenizer_backend import QwenRawTextEncoder, load_local_qwen_stock_backend
+from halo.model_loading.tokenizer_backend import (
+    QwenRawTextEncoder,
+    load_local_qwen_raw_text_encoder,
+    load_local_qwen_stock_backend,
+)
+
+_QWEN_ADDED_TOKENS = re.compile(rb'("added_tokens":)\s*\[.*?\](?=\s*,\s*"normalizer":)', re.DOTALL)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +35,64 @@ class _StockMetadata:
 
     def __len__(self) -> int:
         return self.vocab_size
+
+
+def _stock_metadata(asset: tuple[Path, bytes, dict]) -> _StockMetadata:
+    # The hash-verified Qwen files have a dense base vocabulary followed by
+    # consecutive added IDs. These two fields do not require the BPE tables.
+    config = asset[2]
+    added_tokens = config["added_tokens_decoder"]
+    eos_id = next(int(index) for index, token in added_tokens.items() if token["content"] == config["eos_token"])
+    return _StockMetadata(eos_id, max(map(int, added_tokens)) + 1)
+
+
+def _unwrap_tokenizer(tokenizer):
+    return tokenizer
+
+
+class DeferredQwenTokenizer:
+    """Hold audited files until the offline map can build native and HF tables together.
+
+    Non-map uses, including access to mutable tokenizer state, permanently switch to
+    the ordinary HF object. No process or background thread is owned by this proxy.
+    """
+
+    def __init__(self, asset: tuple[Path, bytes, dict]):
+        object.__setattr__(self, "_asset", asset)
+        object.__setattr__(self, "_wrapped", None)
+
+    def materialize(self):
+        if self._wrapped is None:
+            wrapped = load_local_qwen_raw_text_encoder(*self._asset).hf_tokenizer
+            object.__setattr__(self, "_wrapped", wrapped)
+            object.__setattr__(self, "_asset", None)
+        return self._wrapped
+
+    @property
+    def __class__(self):
+        return Qwen2Tokenizer
+
+    def __getattr__(self, name):
+        if name in ("_asset", "_wrapped"):
+            raise AttributeError(name)
+        if self._asset is not None:
+            if name in ("eos_token", "pad_token"):
+                return self._asset[2][name]
+            if name == "eos_token_id":
+                return _stock_metadata(self._asset).eos_token_id
+        return getattr(self.materialize(), name)
+
+    def __setattr__(self, name, value):
+        setattr(self.materialize(), name, value)
+
+    def __len__(self):
+        return len(_stock_metadata(self._asset)) if self._asset is not None else len(self._wrapped)
+
+    def __call__(self, *args, **kwargs):
+        return self.materialize()(*args, **kwargs)
+
+    def __reduce__(self):
+        return _unwrap_tokenizer, (self.materialize(),)
 
 
 def _answer(conn: Connection, tokenizer, texts: list[str], limit: BoundedSemaphore) -> None:
@@ -42,14 +110,11 @@ def _answer(conn: Connection, tokenizer, texts: list[str], limit: BoundedSemapho
 
 
 def _serve(listener: Listener, ready: Connection, asset: tuple[Path, bytes, dict]) -> None:
-    # The backend lives for the entire lifetime of this isolated child. Leave
-    # its large vocabulary to process teardown after all requests have joined.
-    global _stock_backend
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     with listener, ready:
         try:
             _, source_json, config = asset
-            _stock_backend = backend = load_local_qwen_stock_backend(source_json)
+            backend = load_local_qwen_stock_backend(source_json)
             backend.no_padding()
             backend.no_truncation()
             eos_id = backend.token_to_id(config["eos_token"])
@@ -109,14 +174,19 @@ class _Fallback:
 @contextmanager
 def start_qwen_split_tokenizers(
     asset: tuple[Path, bytes, dict],
+    *,
+    defer_native: bool = False,
 ) -> Iterator[tuple[QwenRawTextEncoder, _StockMetadata]]:
     """Build the exact HF and native tokenizers concurrently on Linux."""
-    # The hash-verified Qwen files have a dense base vocabulary followed by
-    # consecutive added IDs. These two fields do not require the BPE tables.
-    config = asset[2]
-    added_tokens = config["added_tokens_decoder"]
-    eos_id = next(int(index) for index, token in added_tokens.items() if token["content"] == config["eos_token"])
-    metadata = _StockMetadata(eos_id, max(map(int, added_tokens)) + 1)
+    metadata = _stock_metadata(asset)
+    if ArrowTokenizer is not None:
+        encoder = QwenRawTextEncoder(None, asset[1])
+        encoder.defer_arrow_encoder(partial(ArrowTokenizer, audited_reachable=True, parallel=True))
+        encoder.use_stock_pretokenizer(QwenPretokenizerFallback(encoder, asset[2]["added_tokens_decoder"]))
+        if not defer_native:
+            encoder.prepare_for_fork()
+        yield encoder, metadata
+        return
     context = multiprocessing.get_context("fork")
     fallback = _Fallback("\0halo-qwen-" + secrets.token_hex(12), secrets.token_bytes(32))
     with Listener(fallback.address, family="AF_UNIX", backlog=32, authkey=fallback.key) as listener:
@@ -125,10 +195,16 @@ def start_qwen_split_tokenizers(
         process.start()
     send.close()
     try:
-        encoder = QwenRawTextEncoder(None, asset[1], stock_encode=fallback, stock_finish=fallback.finish)
-        if all(re.match(QWEN3_ADDED_TOKEN_PREFIX, token["content"]) for token in added_tokens.values()):
-            encoder.prepare_from_ranks(load_qwen_ranks(asset[1]))
-        encoder.prepare_for_fork()
+        added_tokens = asset[2]["added_tokens_decoder"]
+        # The input guards send possible added-token markers to the stock
+        # backend. The native encoder can skip scanning for those tokens again.
+        native_json = asset[1]
+        can_skip_markers = all(re.match(QWEN3_ADDED_TOKEN_PREFIX, token["content"]) for token in added_tokens.values())
+        if can_skip_markers:
+            native_json = _QWEN_ADDED_TOKENS.sub(rb"\1 []", native_json, count=1)
+        encoder = QwenRawTextEncoder(None, native_json, stock_encode=fallback, stock_finish=fallback.finish)
+        if not defer_native:
+            encoder.prepare_for_fork()
         yield encoder, metadata
         if not receive.poll(30):
             raise RuntimeError("The Qwen stock tokenizer worker did not start.")
