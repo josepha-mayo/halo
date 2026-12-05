@@ -287,9 +287,9 @@ def stage_parquet_inputs(
     context = multiprocessing.get_context("fork")
     workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
     # Read ahead while the tokenizers compile and the packing processes start.
-    records = context.Queue(maxsize=4 * workers)
+    slot_count = min(MAX_TEXT_SLOTS, 8 * workers)
+    records = context.Queue(maxsize=slot_count)
     stopped = context.Event()
-    slot_count = min(MAX_TEXT_SLOTS, 4 * workers)
     released, release = context.Pipe(duplex=False)
     with released, release, mmap(-1, slot_count * TEXT_SLOT_BYTES) as storage:
         process = context.Process(

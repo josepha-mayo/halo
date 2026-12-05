@@ -10,7 +10,7 @@ import numpy as np
 import pyarrow as pa
 
 TEXT_SLOT_BYTES = 12 * 1024**2
-MAX_TEXT_SLOTS = 64
+MAX_TEXT_SLOTS = 128
 
 
 @dataclass(frozen=True, slots=True)

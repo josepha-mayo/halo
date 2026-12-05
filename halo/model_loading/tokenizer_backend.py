@@ -106,6 +106,11 @@ class QwenRawTextEncoder:
                 self._encoder = gigatoken.Tokenizer.from_json(self._backend_json)
                 self._backend_json = None
 
+    def prepare_from_ranks(self, encoder) -> None:
+        """Use a freshly built rank-equivalent native encoder."""
+        self._encoder = encoder
+        self._backend_json = None
+
     def prepare_for_fork(self) -> None:
         """Prepare the model, using its existing vocabulary cache in each forked worker."""
         self.prepare()

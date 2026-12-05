@@ -1,5 +1,7 @@
 """DerivedAge-based codepoint gate for the audited Qwen3 tokenizer pair."""
 
+QWEN3_ADDED_TOKEN_PREFIX = r"<(?:\||/?t)"
+
 # Hugging Face's NFC table uses Unicode 9. Permit assigned BMP scalars up to that
 # version and use fallback for later assignments or possible added-token markers.
 # All added tokens in the hash-pinned tokenizer are literal and start with
@@ -7,8 +9,41 @@
 # Source: https://www.unicode.org/Public/17.0.0/ucd/DerivedAge.txt
 # Unicode License: https://www.unicode.org/license.txt
 # The RE2 character class lists rejected scalars, including codepoints above the BMP.
+# Also exclude NFC_Quick_Check=No/Maybe and all nonzero combining classes
+# in the permitted BMP range. This covers composition (including Hangul)
+# and canonical reordering, so the remaining sequences are already in NFC.
+# Source: https://www.unicode.org/Public/17.0.0/ucd/DerivedNormalizationProps.txt
+# Combining classes are stable for the assigned Unicode 9 subset.
+_NFC_UNSAFE = (
+    r"\x{300}-\x{34e}\x{350}-\x{36f}\x{374}\x{37e}\x{387}\x{483}-\x{487}\x{591}-\x{5bd}\x{5bf}"
+    r"\x{5c1}-\x{5c2}\x{5c4}-\x{5c5}\x{5c7}\x{610}-\x{61a}\x{64b}-\x{65f}\x{670}\x{6d6}-\x{6dc}"
+    r"\x{6df}-\x{6e4}\x{6e7}-\x{6e8}\x{6ea}-\x{6ed}\x{711}\x{730}-\x{74a}\x{7eb}-\x{7f3}\x{7fd}"
+    r"\x{816}-\x{819}\x{81b}-\x{823}\x{825}-\x{827}\x{829}-\x{82d}\x{859}-\x{85b}\x{898}-\x{89f}"
+    r"\x{8ca}-\x{8e1}\x{8e3}-\x{8ff}\x{93c}\x{94d}\x{951}-\x{954}\x{958}-\x{95f}\x{9bc}\x{9be}"
+    r"\x{9cd}\x{9d7}\x{9dc}-\x{9dd}\x{9df}\x{9fe}\x{a33}\x{a36}\x{a3c}\x{a4d}\x{a59}-\x{a5b}\x{a5e}"
+    r"\x{abc}\x{acd}\x{b3c}\x{b3e}\x{b4d}\x{b56}-\x{b57}\x{b5c}-\x{b5d}\x{bbe}\x{bcd}\x{bd7}\x{c3c}"
+    r"\x{c4d}\x{c55}-\x{c56}\x{cbc}\x{cc2}\x{ccd}\x{cd5}-\x{cd6}\x{d3b}-\x{d3c}\x{d3e}\x{d4d}\x{d57}"
+    r"\x{dca}\x{dcf}\x{ddf}\x{e38}-\x{e3a}\x{e48}-\x{e4b}\x{eb8}-\x{eba}\x{ec8}-\x{ecb}"
+    r"\x{f18}-\x{f19}\x{f35}\x{f37}\x{f39}\x{f43}\x{f4d}\x{f52}\x{f57}\x{f5c}\x{f69}\x{f71}-\x{f76}"
+    r"\x{f78}\x{f7a}-\x{f7d}\x{f80}-\x{f84}\x{f86}-\x{f87}\x{f93}\x{f9d}\x{fa2}\x{fa7}\x{fac}\x{fb9}"
+    r"\x{fc6}\x{102e}\x{1037}\x{1039}-\x{103a}\x{108d}\x{1161}-\x{1175}\x{11a8}-\x{11c2}"
+    r"\x{135d}-\x{135f}\x{1714}-\x{1715}\x{1734}\x{17d2}\x{17dd}\x{18a9}\x{1939}-\x{193b}"
+    r"\x{1a17}-\x{1a18}\x{1a60}\x{1a75}-\x{1a7c}\x{1a7f}\x{1ab0}-\x{1abd}\x{1abf}-\x{1ace}"
+    r"\x{1b34}-\x{1b35}\x{1b44}\x{1b6b}-\x{1b73}\x{1baa}-\x{1bab}\x{1be6}\x{1bf2}-\x{1bf3}\x{1c37}"
+    r"\x{1cd0}-\x{1cd2}\x{1cd4}-\x{1ce0}\x{1ce2}-\x{1ce8}\x{1ced}\x{1cf4}\x{1cf8}-\x{1cf9}"
+    r"\x{1dc0}-\x{1dff}\x{1f71}\x{1f73}\x{1f75}\x{1f77}\x{1f79}\x{1f7b}\x{1f7d}\x{1fbb}\x{1fbe}"
+    r"\x{1fc9}\x{1fcb}\x{1fd3}\x{1fdb}\x{1fe3}\x{1feb}\x{1fee}-\x{1fef}\x{1ff9}\x{1ffb}\x{1ffd}"
+    r"\x{2000}-\x{2001}\x{20d0}-\x{20dc}\x{20e1}\x{20e5}-\x{20f0}\x{2126}\x{212a}-\x{212b}"
+    r"\x{2329}-\x{232a}\x{2adc}\x{2cef}-\x{2cf1}\x{2d7f}\x{2de0}-\x{2dff}\x{302a}-\x{302f}"
+    r"\x{3099}-\x{309a}\x{a66f}\x{a674}-\x{a67d}\x{a69e}-\x{a69f}\x{a6f0}-\x{a6f1}\x{a806}\x{a82c}"
+    r"\x{a8c4}\x{a8e0}-\x{a8f1}\x{a92b}-\x{a92d}\x{a953}\x{a9b3}\x{a9c0}\x{aab0}\x{aab2}-\x{aab4}"
+    r"\x{aab7}-\x{aab8}\x{aabe}-\x{aabf}\x{aac1}\x{aaf6}\x{abed}\x{f900}-\x{fa0d}\x{fa10}\x{fa12}"
+    r"\x{fa15}-\x{fa1e}\x{fa20}\x{fa22}\x{fa25}-\x{fa26}\x{fa2a}-\x{fa6d}\x{fa70}-\x{fad9}"
+    r"\x{fb1d}-\x{fb1f}\x{fb2a}-\x{fb36}\x{fb38}-\x{fb3c}\x{fb3e}\x{fb40}-\x{fb41}\x{fb43}-\x{fb44}"
+    r"\x{fb46}-\x{fb4e}\x{fe20}-\x{fe2f}"
+)
 QWEN3_UNICODE9_FALLBACK = (
-    r"[\x{378}-\x{379}\x{380}-\x{383}\x{38b}\x{38d}\x{3a2}\x{530}\x{557}-\x{558}\x{560}\x{588}"
+    "[" + _NFC_UNSAFE + r"\x{378}-\x{379}\x{380}-\x{383}\x{38b}\x{38d}\x{3a2}\x{530}\x{557}-\x{558}\x{560}\x{588}"
     r"\x{58b}-\x{58c}\x{590}\x{5c8}-\x{5cf}\x{5eb}-\x{5ef}\x{5f5}-\x{5ff}\x{61d}\x{70e}"
     r"\x{74b}-\x{74c}\x{7b2}-\x{7bf}\x{7fb}-\x{7ff}\x{82e}-\x{82f}\x{83f}\x{85c}-\x{85d}"
     r"\x{85f}-\x{89f}\x{8b5}\x{8be}-\x{8d3}\x{984}\x{98d}-\x{98e}\x{991}-\x{992}\x{9a9}\x{9b1}"
@@ -61,5 +96,5 @@ QWEN3_UNICODE9_FALLBACK = (
     r"\x{fb42}\x{fb45}\x{fbc2}-\x{fbd2}\x{fd40}-\x{fd4f}\x{fd90}-\x{fd91}\x{fdc8}-\x{fdcf}"
     r"\x{fdfe}-\x{fdff}\x{fe1a}-\x{fe1f}\x{fe53}\x{fe67}\x{fe6c}-\x{fe6f}\x{fe75}\x{fefd}-\x{fefe}"
     r"\x{ff00}\x{ffbf}-\x{ffc1}\x{ffc8}-\x{ffc9}\x{ffd0}-\x{ffd1}\x{ffd8}-\x{ffd9}\x{ffdd}-\x{ffdf}"
-    r"\x{ffe7}\x{ffef}-\x{fff8}\x{10000}-\x{10ffff}]|<(?:\||/?t)"
+    r"\x{ffe7}\x{ffef}-\x{fff8}\x{10000}-\x{10ffff}]|" + QWEN3_ADDED_TOKEN_PREFIX
 )
