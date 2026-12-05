@@ -139,3 +139,7 @@ def test_streaming_preserves_other_parquet_column_interpretations(tmp_path):
         model_name_or_path="test-tokenizer", mode="text", pack_sequences=True, packing_strategy="bfd", num_proc=2
     )
     assert stream_parquet.open_stream_parquet(str(source), cfg, None) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
