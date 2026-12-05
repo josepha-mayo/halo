@@ -75,3 +75,7 @@ def test_qwen_bulk_encoder_preserves_order_and_routes_unsafe_documents(monkeypat
     assert bulk_batches == [[mixed[0], mixed[2]], ["another raw document"]]
     assert stock_batches == [[mixed[1], mixed[3], mixed[4]], ["U+2000: \u2000", "U+2001: \u2001"]]
     assert initialized == [stock.backend_tokenizer]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
