@@ -95,10 +95,12 @@ JSON directly to the native encoder.
 A single local, plain-schema Parquet file can stream through the audited Qwen3 text path for
 an unsharded BFD bake with EOS enabled and no held-out split. The reader groups accepted
 documents exactly as the standard packer does. A local audited snapshot starts a separate
-Parquet producer during tokenizer startup. Fork workers share one cold native tokenizer
-and consume ordered Arrow groups through a bounded queue. They pack native token
-buffers and write packed Arrow while the next input groups are read. Unsupported text
-fragments fall back to HF at boundaries that preserve Qwen tokenization. The standard
+Parquet producer during tokenizer startup. The producer stages ordered Arrow groups
+through a bounded queue. Fork workers share one cold native tokenizer. Each worker
+starts packing as soon as it forks, and the coordinator sends the next group to a
+worker as it finishes. Workers write packed Arrow while the producer reads further
+input groups. Unsupported text fragments fall back to HF at boundaries that preserve
+Qwen tokenization. The standard
 DatasetDict layout and metadata stamp finalize the artifact. Local packed Arrow files
 can be linked directly into that layout once all workers finish.
 
