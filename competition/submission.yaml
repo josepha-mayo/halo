@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "RTX 6000 PRO"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 0.801        # elapsed minutes for a clean candidate measure, including public downloads
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -161,10 +161,22 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/evidence/direct-publication/result.json", "competition/evidence/direct-publication"]
 agents: [{name: "Codex", model: "GPT-6"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: >-
+  Stock and candidate medians were 26.613 s and 2.553 s in the scored preparation clock,
+  and 40.8 s and 16.9 s from launch to exit. The candidate scored 10.424x on the unchanged
+  Qwen3 reference row. All six timed repeats shared packed SHA-256
+  67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee
+  over 22,199 packed rows and 90,590,358 input tokens from 100,000 documents.
+  The measured implementation is 2232ee1bc1fab44b9cc66e3bbb3ed8abdde08619.
+  Stock-image rerun steps are in competition/RERUN.md. The separate candidate check
+  took 48.035 s end to end from empty cache and scratch, with 2.653 s in the scored clock.
+limitations: >-
+  Measured single-file local Parquet preparation with the audited Qwen3 tokenizer,
+  best-fit-decreasing packing and 16 pinned CPU workers. The measured path stages
+  bounded Arrow groups in local scratch. Cross-filesystem output placement can
+  copy packed files when hard links are unavailable.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

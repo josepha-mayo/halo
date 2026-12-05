@@ -5,6 +5,7 @@
 - Category data-processing
 - Reference row qwen3-4b-data-processing-cpu16
 - Team lead @josepha-mayo
+- Submission branch `opt-hf-exact-prefix`
 
 ## What changed
 
@@ -14,13 +15,17 @@ The publisher links the packed Arrow files into the standard dataset layout. The
 
 ## Result
 
-The 100,000-document preparation benchmark rose from 3,757.6 to 39,169.6 rows/s. Median scored time fell from 26.613 to 2.553 seconds, a 10.424× speedup. Three timed launches per side ran with 16 pinned CPUs on an RTX 6000 PRO host. All six produced identical ordered packed digests. Median launch-to-exit time fell from 40.8 to 16.9 seconds.
+The 100,000-document preparation benchmark rose from 3,757.6 to 39,169.6 rows/s. Median scored time fell from 26.613 to 2.553 seconds, a 10.424× speedup. Three timed launches per side ran with 16 pinned CPUs on an RTX 6000 PRO host. All six produced the same ordered packed SHA-256 `67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee`. Median launch-to-exit time fell from 40.8 to 16.9 seconds.
 
 ## How to reproduce
 
 ```bash
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
 ```
+
+[Stock-image rerun steps](RERUN.md) · [Reference result](evidence/direct-publication/result.json)
+
+The fast path applies to the audited Qwen3 tokenizer and local Parquet inputs with the measured packing format.
 
 ## Builds on
 
