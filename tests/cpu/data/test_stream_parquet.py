@@ -27,7 +27,7 @@ def test_routed_groups_keep_fallback_positions_across_arrow_chunks():
         pa.chunked_array([["safe", "💡"], ["<", "<|special|>"]]),
         pa.chunked_array([["</t>", "also safe"], ["une lettre"]]),
     ]
-    routed = list(stream_parquet._routed_groups(iter(inputs), workers=2))
+    routed = [stream_parquet._route_group(group) for group in inputs]
     assert [group.to_pylist() for group, _ in routed] == [group.to_pylist() for group in inputs]
     assert [positions for _, positions in routed] == [(1, 3), (0,)]
 
@@ -61,7 +61,7 @@ class _TestTokenizer:
     or multiprocessing.get_start_method(allow_none=True) not in (None, "fork"),
     reason="The streaming path requires a fork context.",
 )
-@pytest.mark.parametrize("input_mode", ["shared_prefix", "no_prefix", "reader_process"])
+@pytest.mark.parametrize("input_mode", ["shared_prefix", "no_prefix", "reader_process", "bounded_reader"])
 def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, monkeypatch, input_mode):
     if input_mode == "no_prefix":
         monkeypatch.setattr(stream_parquet, "_PREFETCH_BYTES", 0)
@@ -73,6 +73,10 @@ def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, mo
         "abc" * 29,
         "déjà vu",
     ]
+    if input_mode == "bounded_reader":
+        # Force slot reuse while at least one more task awaits dispatch.
+        monkeypatch.setattr(stream_parquet, "MAX_TEXT_SLOTS", 3)
+        documents *= 8
     source = tmp_path / "text.parquet"
     pq.write_table(pa.table({"text": documents, "unused": list(range(len(documents)))}), source, row_group_size=137)
     cfg = PreprocessingConfig(
@@ -90,7 +94,7 @@ def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, mo
     scratch.mkdir()
 
     with guard:
-        if input_mode == "reader_process":
+        if input_mode in ("reader_process", "bounded_reader"):
             with stream_parquet.stage_parquet_inputs(guard, cfg, str(scratch)) as staged:
                 got = stream_parquet.stream_packed_text(
                     guard, _TestEncoder(), cfg, eos, str(scratch), staged_inputs=staged

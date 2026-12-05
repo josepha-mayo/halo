@@ -1,0 +1,26 @@
+{
+  "pooled": {
+    "median_seconds": 0.8795,
+    "samples_seconds": [
+      0.892,
+      0.867
+    ],
+    "packed_digest": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee"
+  },
+  "deep": {
+    "median_seconds": 0.784,
+    "samples_seconds": [
+      0.785,
+      0.783
+    ],
+    "packed_digest": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee"
+  },
+  "scheduled": {
+    "median_seconds": 0.8335,
+    "samples_seconds": [
+      0.843,
+      0.824
+    ],
+    "packed_digest": "67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee"
+  }
+}

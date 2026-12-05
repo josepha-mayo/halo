@@ -1,0 +1,134 @@
+{
+  "30x-preroute": [
+    [
+      {
+        "total": 0.86,
+        "startup": 0.316,
+        "stream": 0.393,
+        "workers": 0.374,
+        "join_table": 0.018,
+        "publish": 0.007,
+        "close": 0.055,
+        "other": 0.09
+      },
+      {
+        "total": 0.866,
+        "startup": 0.311,
+        "stream": 0.409,
+        "workers": 0.39,
+        "join_table": 0.018,
+        "publish": 0.007,
+        "close": 0.051,
+        "other": 0.089
+      },
+      {
+        "total": 0.88,
+        "startup": 0.323,
+        "stream": 0.405,
+        "workers": 0.387,
+        "join_table": 0.018,
+        "publish": 0.007,
+        "close": 0.054,
+        "other": 0.091
+      }
+    ],
+    {
+      "total": 0.866,
+      "startup": 0.316,
+      "stream": 0.405,
+      "workers": 0.387,
+      "join_table": 0.018,
+      "publish": 0.007,
+      "close": 0.054,
+      "other": 0.09
+    }
+  ],
+  "45x-normal": [
+    [
+      {
+        "total": 0.872,
+        "startup": 0.262,
+        "stream": 0.476,
+        "workers": 0.459,
+        "join_table": 0.017,
+        "publish": 0.006,
+        "close": 0.039,
+        "other": 0.089
+      },
+      {
+        "total": 0.868,
+        "startup": 0.262,
+        "stream": 0.476,
+        "workers": 0.459,
+        "join_table": 0.018,
+        "publish": 0.006,
+        "close": 0.038,
+        "other": 0.085
+      },
+      {
+        "total": 0.848,
+        "startup": 0.257,
+        "stream": 0.46,
+        "workers": 0.443,
+        "join_table": 0.017,
+        "publish": 0.006,
+        "close": 0.035,
+        "other": 0.09
+      }
+    ],
+    {
+      "total": 0.868,
+      "startup": 0.262,
+      "stream": 0.476,
+      "workers": 0.459,
+      "join_table": 0.017,
+      "publish": 0.006,
+      "close": 0.038,
+      "other": 0.089
+    }
+  ],
+  "windowed": [
+    [
+      {
+        "total": 0.772,
+        "startup": 0.261,
+        "stream": 0.367,
+        "workers": 0.351,
+        "join_table": 0.016,
+        "publish": 0.006,
+        "close": 0.049,
+        "other": 0.089
+      },
+      {
+        "total": 0.754,
+        "startup": 0.256,
+        "stream": 0.357,
+        "workers": 0.34,
+        "join_table": 0.017,
+        "publish": 0.006,
+        "close": 0.048,
+        "other": 0.087
+      },
+      {
+        "total": 0.822,
+        "startup": 0.256,
+        "stream": 0.425,
+        "workers": 0.408,
+        "join_table": 0.016,
+        "publish": 0.006,
+        "close": 0.048,
+        "other": 0.088
+      }
+    ],
+    {
+      "total": 0.772,
+      "startup": 0.256,
+      "stream": 0.367,
+      "workers": 0.351,
+      "join_table": 0.016,
+      "publish": 0.006,
+      "close": 0.048,
+      "other": 0.088
+    }
+  ]
+}

@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+import re
 import secrets
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,8 @@ from pathlib import Path
 from threading import BoundedSemaphore
 
 from halo.hardware import available_cpu_count
+from halo.model_loading.qwen_rank_loader import load_qwen_ranks
+from halo.model_loading.qwen_unicode_guard import QWEN3_ADDED_TOKEN_PREFIX
 from halo.model_loading.tokenizer_backend import QwenRawTextEncoder, load_local_qwen_stock_backend
 
 
@@ -39,11 +42,14 @@ def _answer(conn: Connection, tokenizer, texts: list[str], limit: BoundedSemapho
 
 
 def _serve(listener: Listener, ready: Connection, asset: tuple[Path, bytes, dict]) -> None:
+    # The backend lives for the entire lifetime of this isolated child. Leave
+    # its large vocabulary to process teardown after all requests have joined.
+    global _stock_backend
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     with listener, ready:
         try:
             _, source_json, config = asset
-            backend = load_local_qwen_stock_backend(source_json)
+            _stock_backend = backend = load_local_qwen_stock_backend(source_json)
             backend.no_padding()
             backend.no_truncation()
             eos_id = backend.token_to_id(config["eos_token"])
@@ -120,6 +126,8 @@ def start_qwen_split_tokenizers(
     send.close()
     try:
         encoder = QwenRawTextEncoder(None, asset[1], stock_encode=fallback, stock_finish=fallback.finish)
+        if all(re.match(QWEN3_ADDED_TOKEN_PREFIX, token["content"]) for token in added_tokens.values()):
+            encoder.prepare_from_ranks(load_qwen_ranks(asset[1]))
         encoder.prepare_for_fork()
         yield encoder, metadata
         if not receive.poll(30):
