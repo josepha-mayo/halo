@@ -29,7 +29,11 @@ from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_datas
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
-from halo.model_loading.tokenizer_backend import has_local_qwen_raw_text_tokenizer, resolve_qwen_raw_text_encoder
+from halo.model_loading.tokenizer_backend import (
+    load_local_qwen_raw_text_encoder,
+    read_local_qwen_tokenizer_files,
+    resolve_qwen_raw_text_encoder,
+)
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -276,11 +280,20 @@ def bake(
             stack.callback(parquet.close)
         prepared = None
         with contextlib.ExitStack() as startup:
-            source = None
-            if parquet is not None and has_local_qwen_raw_text_tokenizer(config.model_name_or_path):
+            asset = None
+            if parquet is not None and not any(
+                (config.pad_token, config.eos_token, config.bos_token, config.chat_template)
+            ):
+                asset = read_local_qwen_tokenizer_files(config.model_name_or_path)
+            if asset is not None:
                 source, ready = startup.enter_context(prefetch_packed_text(parquet, config.text_field))
-            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-            encoder = resolve_qwen_raw_text_encoder(tokenizer_or_processor) if parquet is not None else None
+                logger.info("Loading tokenizer from %s", config.model_name_or_path)
+                encoder = load_local_qwen_raw_text_encoder(*asset)
+                tokenizer_or_processor = encoder.hf_tokenizer
+            else:
+                source = None
+                tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+                encoder = resolve_qwen_raw_text_encoder(tokenizer_or_processor) if parquet is not None else None
             eos_token_id = tokenizer_or_processor.eos_token_id if encoder is not None else None
             if source is not None and encoder is not None and eos_token_id is not None:
                 encoder.prepare()

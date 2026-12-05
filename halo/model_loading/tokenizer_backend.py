@@ -4,13 +4,16 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
-from transformers import Qwen2Tokenizer
+from tokenizers import Regex, decoders, pre_tokenizers
+from transformers import AddedToken, Qwen2Tokenizer
+from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
 
 if TYPE_CHECKING:
     import numpy as np
@@ -40,6 +43,7 @@ _TRUNCATION_PROBE_LENGTH = 4
 # independent of the corpus and of the path the tokenizer was loaded from.
 _QWEN3_BULK_BACKEND_SHA256 = "41e00eccf531cffc2e562d38bdd879d41e5044ea279af5b73c6a32aabcc8fe04"
 _QWEN3_TOKENIZER_FILES = {
+    "config.json": "5beea1a4a34c62782bfb2f911c606741a3bab8f92d80a118fa053c28af12e8ba",
     "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
     "tokenizer_config.json": "a62ff0a2472a0fa1b8eaabcb57c59b58afa42a22831dc141400b6e0cf2b65ce3",
 }
@@ -63,6 +67,10 @@ class QwenRawTextEncoder:
 
     def __reduce__(self):
         return type(self), (self._tokenizer,)
+
+    @property
+    def hf_tokenizer(self) -> PreTrainedTokenizer:
+        return self._tokenizer
 
     @property
     def cache_key(self) -> tuple[str, str, str]:
@@ -124,19 +132,53 @@ def _qwen_raw_text_runtime_supported() -> bool:
     )
 
 
-def has_local_qwen_raw_text_tokenizer(model_path: str) -> bool:
-    """Identify local assets eligible for speculative reading before HF constructs the tokenizer."""
+def read_local_qwen_tokenizer_files(model_path: str) -> tuple[Path, str, dict[str, Any]] | None:
+    """Read the audited local JSON assets, including the tokenizer configuration."""
     root = Path(model_path)
     if not root.is_dir() or not _qwen_raw_text_runtime_supported():
-        return False
+        return None
     try:
+        # Optional HF sidecars can change added tokens or the chat template.
+        if any(
+            (root / name).exists()
+            for name in ("special_tokens_map.json", "added_tokens.json", "chat_template.jinja", "chat_templates")
+        ):
+            return None
+        files = {}
         for name, digest in _QWEN3_TOKENIZER_FILES.items():
-            with (root / name).open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                    return False
+            data = (root / name).read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest:
+                return None
+            files[name] = data
     except OSError:
-        return False
-    return True
+        return None
+    return root, files["tokenizer.json"].decode("utf-8"), json.loads(files["tokenizer_config.json"])
+
+
+def load_local_qwen_raw_text_encoder(
+    root: Path, source_json: str, tokenizer_config: dict[str, Any]
+) -> QwenRawTextEncoder:
+    """Load the pinned wrapper directly, preserving its stock backend and raw-token semantics."""
+    kwargs = tokenizer_config.copy()
+    kwargs["added_tokens_decoder"] = {
+        int(key): AddedToken(**value) for key, value in kwargs["added_tokens_decoder"].items()
+    }
+    kwargs["extra_special_tokens"] = kwargs.pop("additional_special_tokens")
+    kwargs.pop("tokenizer_class")
+    kwargs.pop("add_bos_token")
+    tokenizer = Qwen2Tokenizer(tokenizer_file=str(root / "tokenizer.json"), name_or_path=str(root), **kwargs)
+    backend = tokenizer.backend_tokenizer
+    # Match Qwen2Tokenizer's reconstructed ByteLevel settings, including its offsets and decoder.
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(PRETOKENIZE_REGEX), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    # The verified source JSON differs from the reconstructed backend only in these ByteLevel flags.
+    # Gigatoken returns token IDs. It ignores offsets and does no decoding on this path.
+    return QwenRawTextEncoder(tokenizer, source_json)
 
 
 def resolve_qwen_raw_text_encoder(tokenizer: PreTrainedTokenizer) -> QwenRawTextEncoder | None:

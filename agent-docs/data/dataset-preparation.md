@@ -88,7 +88,9 @@ and last 64 rows raises when every label is `-100`.
 The stock image can accelerate raw-text batches from the pinned Qwen3-4B-Instruct-2507 tokenizer
 with Gigatoken 0.9.0. The HF path handles documents outside the audited NFC character ranges
 and documents that may contain literal added tokens. Tokenizer overrides that change the
-serialized backend use the standard HF path.
+serialized backend use the standard HF path. A local snapshot with audited file hashes
+can initialize the same wrapper from the serialized vocabulary and pass the verified
+JSON directly to the native encoder.
 
 A single local, plain-schema Parquet file can stream through the audited Qwen3 text path for
 an unsharded BFD bake with EOS enabled and no held-out split. The reader groups accepted
