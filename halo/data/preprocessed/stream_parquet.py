@@ -25,6 +25,7 @@ from datasets.table import MemoryMappedTable, concat_tables
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, pack_document_batch, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.parquet_page_batches import MappedTextParquet, parallel_text_batches
 from halo.data.preprocessed.stream_encoded_lists import encode_bfd_documents, pack_arrow_bfd
 from halo.data.sources.paths import parse_dataset_source
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
@@ -72,7 +73,7 @@ def open_stream_parquet(path: str, config: PreprocessingConfig, test_size: float
         return None
 
     try:
-        parquet = pq.ParquetFile(source, memory_map=True, pre_buffer=False)
+        parquet = MappedTextParquet(str(source))
     except (OSError, pa.ArrowInvalid):
         return None
     schema = parquet.schema_arrow
@@ -89,9 +90,14 @@ def open_stream_parquet(path: str, config: PreprocessingConfig, test_size: float
     return parquet
 
 
-def _accepted_batches(parquet: pq.ParquetFile, text_column: str) -> Iterator[pa.Array]:
-    for batch in parquet.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[text_column], use_threads=False):
-        values = batch.column(0)
+def _accepted_batches(parquet: pq.ParquetFile, text_column: str, *, page_workers: int = 1) -> Iterator[pa.Array]:
+    values_iter = parallel_text_batches(parquet, text_column, page_workers)
+    if values_iter is None:
+        batches = parquet.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[text_column], use_threads=False)
+        values_iter = (batch.column(0) for batch in batches)
+    else:
+        logger.info("Decoding independent Parquet page ranges with %d workers", page_workers)
+    for values in values_iter:
         keep = pc.not_equal(values, "")
         if values.null_count or not pc.all(keep).as_py():
             values = pc.filter(values, keep)
@@ -166,7 +172,9 @@ def _stage_parquet_inputs(parquet: pq.ParquetFile, text_column: str, scratch: st
     """Decode Arrow outside the tokenizer's interpreter and stage source-order packing groups."""
     try:
         prefix = pa.chunked_array([], type=parquet.schema_arrow.field(text_column).type)
-        groups = _ordered_groups(prefix, _accepted_batches(parquet, text_column))
+        groups = _ordered_groups(
+            prefix, _accepted_batches(parquet, text_column, page_workers=min(4, available_cpu_count()))
+        )
         for index, group in enumerate(groups):
             if stopped.is_set():
                 return

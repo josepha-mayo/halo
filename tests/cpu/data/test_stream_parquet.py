@@ -12,6 +12,7 @@ from datasets import Dataset, load_from_disk
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, coordinated_pack
 from halo.data.preprocessed import stream_encoded_lists, stream_parquet
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.parquet_page_batches import MappedTextParquet, parallel_text_batches
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits
 
 
@@ -139,6 +140,19 @@ def test_streaming_preserves_other_parquet_column_interpretations(tmp_path):
         model_name_or_path="test-tokenizer", mode="text", pack_sequences=True, packing_strategy="bfd", num_proc=2
     )
     assert stream_parquet.open_stream_parquet(str(source), cfg, None) is None
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("dictionary", [False, True])
+def test_parallel_parquet_pages_preserve_nulls_text_and_order(tmp_path, version, dictionary):
+    path = tmp_path / "pages.parquet"
+    docs = [None if i % 97 == 0 else f"{i} d’où vient ce texte?" * (1 + i % 5) for i in range(12_000)]
+    table = pa.table({"number": range(len(docs)), "words": docs})
+    pq.write_table(table, path, data_page_size=4096, data_page_version=version, use_dictionary=dictionary)
+    with MappedTextParquet(str(path)) as parquet:
+        batches = parallel_text_batches(parquet, "words", workers=3)
+        assert batches is not None
+        assert pa.concat_arrays(list(batches)).equals(table["words"].chunk(0))
 
 
 if __name__ == "__main__":
