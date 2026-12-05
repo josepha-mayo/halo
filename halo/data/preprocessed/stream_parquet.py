@@ -5,9 +5,10 @@ import multiprocessing
 import os
 import threading
 import traceback
+from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from glob import has_magic
 from itertools import chain, islice, repeat
 from mmap import mmap
@@ -18,6 +19,7 @@ from queue import Empty, Full
 from signal import SIGKILL
 from time import perf_counter
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -39,6 +41,7 @@ from halo.data.preprocessed.stream_parquet_buffers import (
 from halo.data.sources.paths import parse_dataset_source
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.hardware import available_cpu_count
+from halo.model_loading.qwen_unicode_guard import QWEN3_UNICODE9_FALLBACK
 from halo.model_loading.tokenizer_backend import QwenRawTextEncoder
 
 logger = logging.getLogger(__name__)
@@ -178,6 +181,27 @@ def _put_group(records, stopped, item: tuple[str, Path | SharedText | str | None
     return False
 
 
+def _route_group(group: pa.ChunkedArray) -> tuple[pa.ChunkedArray, tuple[int, ...]]:
+    stock = pc.match_substring_regex(group, QWEN3_UNICODE9_FALLBACK).to_numpy(zero_copy_only=False)
+    return group, tuple(np.flatnonzero(stock).tolist())
+
+
+def _routed_groups(
+    groups: Iterator[tuple[int, int] | pa.ChunkedArray],
+    workers: int,
+) -> Iterator[tuple[pa.ChunkedArray, tuple[int, ...]]]:
+    """Scan fallback rows concurrently while retaining source order."""
+    with ThreadPoolExecutor(max_workers=workers) as routes:
+        pending = deque()
+        for group in groups:
+            assert isinstance(group, pa.ChunkedArray)
+            pending.append(routes.submit(_route_group, group))
+            if len(pending) == 2 * workers:
+                yield pending.popleft().result()
+        for result in pending:
+            yield result.result()
+
+
 def _stage_parquet_inputs(
     parquet: pq.ParquetFile,
     text_column: str,
@@ -195,21 +219,21 @@ def _stage_parquet_inputs(
         groups = _ordered_groups(
             prefix, _accepted_batches(parquet, text_column, page_workers=min(4, available_cpu_count()))
         )
-        for index, group in enumerate(groups):
-            if stopped.is_set():
-                return
-            assert isinstance(group, pa.ChunkedArray)
-            while released.poll():
-                free.append(released.recv())
-            shared = share_text(group, storage, free[-1]) if free else None
-            if shared is not None:
-                free.pop()
-                payload = shared
-            else:
-                payload = Path(scratch) / f"text-{index:06d}.arrow"
-                _stage_group(group, payload)
-            if not _put_group(records, stopped, ("group", payload)):
-                return
+        with closing(groups), closing(_routed_groups(groups, min(4, available_cpu_count()))) as routed:
+            for index, (group, stock_rows) in enumerate(routed):
+                if stopped.is_set():
+                    return
+                while released.poll():
+                    free.append(released.recv())
+                shared = share_text(group, storage, free[-1], stock_rows) if free else None
+                if shared is not None:
+                    free.pop()
+                    payload = shared
+                else:
+                    payload = Path(scratch) / f"text-{index:06d}.arrow"
+                    _stage_group(group, payload)
+                if not _put_group(records, stopped, ("group", payload)):
+                    return
         _put_group(records, stopped, ("done", None))
     except Exception:
         _put_group(records, stopped, ("error", traceback.format_exc()))
@@ -296,7 +320,8 @@ def _write_group(
         group.unlink()
     if isinstance(worker_encoder, QwenRawTextEncoder) and max_length <= 65536:
         array = text.chunk(0) if text.num_chunks == 1 else text.combine_chunks()
-        packed = pack_arrow_bfd(array, worker_encoder, eos_token_id, max_length)
+        stock_positions = group.stock_rows if isinstance(group, SharedText) else None
+        packed = pack_arrow_bfd(array, worker_encoder, eos_token_id, max_length, stock_positions=stock_positions)
     else:
         tokens = encode_bfd_documents(text.to_pylist(), worker_encoder, eos_token_id, max_length)
         packed = pack_document_batch(pa.table({"input_ids": tokens}), max_length, "bfd")
@@ -414,21 +439,23 @@ def _pack_staged_groups(
 
     ordered = tasks()
     try:
-        for task in islice(ordered, worker_count):
-            parent, child = context.Pipe()
-            entries.append((parent, child, task))
-            if isinstance(task[0], SharedText):
-                slots[parent] = task[0].slot
-        for start in range(0, len(entries), _PACKING_FAMILY_SIZE):
-            owned = range(start, min(start + _PACKING_FAMILY_SIZE, len(entries)))
+        for start in range(0, worker_count, _PACKING_FAMILY_SIZE):
+            for task in islice(ordered, min(worker_count - start, _PACKING_FAMILY_SIZE)):
+                parent, child = context.Pipe()
+                entries.append((parent, child, task))
+                if isinstance(task[0], SharedText):
+                    slots[parent] = task[0].slot
+            if start == len(entries):
+                break
+            owned = range(start, len(entries))
             process = context.Process(
                 target=_start_packing_family,
                 args=(entries, owned, encoder, storage, eos_token_id, max_length),
             )
             process.start()
             families.append(process)
-        for _, child, _ in entries:
-            child.close()
+            for index in owned:
+                entries[index][1].close()
         active = {parent for parent, _, _ in entries}
         for next_task in chain(ordered, repeat(None, len(active))):
             pipe = wait_connections(active)[0]

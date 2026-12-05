@@ -237,9 +237,20 @@ def _encode_arrow_strings(values: pa.Array, encoder: QwenRawTextEncoder, capacit
     return ids
 
 
-def pack_arrow_bfd(group: pa.Array, encoder: QwenRawTextEncoder, eos_id: int, capacity: int) -> pa.Table:
+def pack_arrow_bfd(
+    group: pa.Array,
+    encoder: QwenRawTextEncoder,
+    eos_id: int,
+    capacity: int,
+    *,
+    stock_positions: tuple[int, ...] | None = None,
+) -> pa.Table:
     """Route Arrow documents without materializing audited text and write their tokens in packed order."""
-    needs_stock = pc.match_substring_regex(group, QWEN3_UNICODE9_FALLBACK).to_numpy(zero_copy_only=False)
+    if stock_positions is None:
+        needs_stock = pc.match_substring_regex(group, QWEN3_UNICODE9_FALLBACK).to_numpy(zero_copy_only=False)
+    else:
+        needs_stock = np.zeros(len(group), dtype=np.bool_)
+        needs_stock[list(stock_positions)] = True
     native_rows = np.flatnonzero(~needs_stock)
     stock_rows = np.flatnonzero(needs_stock)
     lengths = np.empty(len(group), dtype=np.int32)

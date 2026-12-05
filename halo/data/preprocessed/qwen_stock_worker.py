@@ -105,6 +105,12 @@ def start_qwen_split_tokenizers(
     asset: tuple[Path, bytes, dict],
 ) -> Iterator[tuple[QwenRawTextEncoder, _StockMetadata]]:
     """Build the exact HF and native tokenizers concurrently on Linux."""
+    # The hash-verified Qwen files have a dense base vocabulary followed by
+    # consecutive added IDs. These two fields do not require the BPE tables.
+    config = asset[2]
+    added_tokens = config["added_tokens_decoder"]
+    eos_id = next(int(index) for index, token in added_tokens.items() if token["content"] == config["eos_token"])
+    metadata = _StockMetadata(eos_id, max(map(int, added_tokens)) + 1)
     context = multiprocessing.get_context("fork")
     fallback = _Fallback("\0halo-qwen-" + secrets.token_hex(12), secrets.token_bytes(32))
     with Listener(fallback.address, family="AF_UNIX", backlog=32, authkey=fallback.key) as listener:
@@ -115,12 +121,14 @@ def start_qwen_split_tokenizers(
     try:
         encoder = QwenRawTextEncoder(None, asset[1], stock_encode=fallback, stock_finish=fallback.finish)
         encoder.prepare_for_fork()
+        yield encoder, metadata
         if not receive.poll(30):
             raise RuntimeError("The Qwen stock tokenizer worker did not start.")
         ok, result = receive.recv()
         if not ok:
             raise RuntimeError(f"The Qwen stock tokenizer worker failed to start: {result}")
-        yield encoder, result
+        if result != metadata:
+            raise RuntimeError("The Qwen stock tokenizer metadata differs from the audited assets.")
     finally:
         receive.close()
         if process.is_alive():

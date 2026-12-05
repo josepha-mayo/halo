@@ -22,6 +22,16 @@ def _ids(text):
     return [ord(character) for character in text.strip()]
 
 
+def test_routed_groups_keep_fallback_positions_across_arrow_chunks():
+    inputs = [
+        pa.chunked_array([["safe", "💡"], ["<", "<|special|>"]]),
+        pa.chunked_array([["</t>", "also safe"], ["une lettre"]]),
+    ]
+    routed = list(stream_parquet._routed_groups(iter(inputs), workers=2))
+    assert [group.to_pylist() for group, _ in routed] == [group.to_pylist() for group in inputs]
+    assert [positions for _, positions in routed] == [(1, 3), (0,)]
+
+
 class _TestEncoder:
     def prepare(self):
         pass

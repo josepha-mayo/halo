@@ -20,6 +20,7 @@ class SharedText:
     offsets_bytes: int
     data_bytes: int
     large: bool
+    stock_rows: tuple[int, ...] | None = None
 
     def read(self, storage: mmap) -> pa.Array:
         start = self.slot * TEXT_SLOT_BYTES
@@ -44,7 +45,9 @@ class StagedTextInputs:
     release: Connection
 
 
-def share_text(group: pa.ChunkedArray, storage: mmap, slot: int) -> SharedText | None:
+def share_text(
+    group: pa.ChunkedArray, storage: mmap, slot: int, stock_rows: tuple[int, ...] | None = None
+) -> SharedText | None:
     """Copy each text slice into the slot once, rebasing its offsets in place."""
     large = pa.types.is_large_string(group.type)
     dtype = np.dtype(np.int64 if large else np.int32)
@@ -71,4 +74,4 @@ def share_text(group: pa.ChunkedArray, storage: mmap, slot: int) -> SharedText |
         byte_cursor, row_cursor = next_byte, next_row
     assert byte_cursor <= data_bytes
     output[-1] = byte_cursor
-    return SharedText(slot, len(group), offsets_bytes, byte_cursor, large)
+    return SharedText(slot, len(group), offsets_bytes, byte_cursor, large, stock_rows)
