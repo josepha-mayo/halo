@@ -1,6 +1,5 @@
 """Read, tokenize and pack ordered groups from a single local Parquet file."""
 
-import gc
 import logging
 import multiprocessing
 import os
@@ -10,6 +9,9 @@ from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from glob import has_magic
+from itertools import chain, islice, repeat
+from multiprocessing.connection import Connection
+from multiprocessing.connection import wait as wait_connections
 from pathlib import Path
 from queue import Empty, Full
 from time import perf_counter
@@ -209,7 +211,8 @@ def stage_parquet_inputs(
     """Overlap the tokenizer with an independently scheduled, bounded Parquet reader."""
     context = multiprocessing.get_context("fork")
     workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
-    records = context.Queue(maxsize=2 * workers)
+    # Read ahead while the tokenizers compile and the packing processes start.
+    records = context.Queue(maxsize=4 * workers)
     stopped = context.Event()
     process = context.Process(
         target=_stage_parquet_inputs, args=(parquet, config.text_field, scratch, records, stopped), daemon=True
@@ -229,8 +232,6 @@ def stage_parquet_inputs(
 
 def _initialize_worker(encoder: QwenRawTextEncoder, shared_text: pa.ChunkedArray | None) -> None:
     global worker_encoder, worker_text
-    # Keep the forked parent graph out of the worker collection cycle.
-    gc.freeze()
     worker_encoder = encoder
     worker_text = shared_text
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -254,6 +255,92 @@ def _write_group(group: Path | tuple[int, int], eos_token_id: int, max_length: i
     with pa.ipc.new_stream(output_path, packed.schema) as writer:
         writer.write_table(packed)
     return len(text)
+
+
+type PackingTask = tuple[Path, Path]
+
+
+def _run_packing_worker(
+    worker_pipe: Connection,
+    coordinator_pipe: Connection,
+    encoder: QwenRawTextEncoder,
+    eos_token_id: int,
+    max_length: int,
+    first: PackingTask,
+) -> None:
+    coordinator_pipe.close()
+    _initialize_worker(encoder, None)
+    with worker_pipe:
+        task: PackingTask | None = first
+        while task is not None:
+            source, output = task
+            try:
+                rows = _write_group(source, eos_token_id, max_length, output)
+            except Exception:
+                worker_pipe.send((0, traceback.format_exc()))
+                return
+            worker_pipe.send((rows, None))
+            task = worker_pipe.recv()
+
+
+def _pack_staged_groups(
+    groups: Iterator[Path],
+    encoder: QwenRawTextEncoder,
+    eos_token_id: int,
+    max_length: int,
+    scratch: str,
+    worker_count: int,
+) -> tuple[int, list[Path]]:
+    """Give each fork its first batch immediately, then dispatch on completion."""
+    context = multiprocessing.get_context("fork")
+    processes, outputs = {}, []
+    accepted = 0
+
+    def tasks() -> Iterator[PackingTask]:
+        for index, group in enumerate(groups):
+            output = Path(scratch) / f"packed-{index:06d}.arrow"
+            outputs.append(output)
+            yield group, output
+
+    ordered = tasks()
+    try:
+        for task in islice(ordered, worker_count):
+            parent, child = context.Pipe()
+            process = context.Process(
+                target=_run_packing_worker,
+                args=(child, parent, encoder, eos_token_id, max_length, task),
+            )
+            with child:
+                try:
+                    process.start()
+                except BaseException:
+                    parent.close()
+                    raise
+            processes[parent] = process
+        active = set(processes)
+        for next_task in chain(ordered, repeat(None, len(active))):
+            pipe = wait_connections(active)[0]
+            try:
+                rows, error = pipe.recv()
+            except EOFError:
+                raise RuntimeError("Parquet packing worker exited before completing its group") from None
+            if error is not None:
+                raise RuntimeError(f"Parquet packing worker failed:\n{error}")
+            accepted += rows
+            pipe.send(next_task)
+            if next_task is None:
+                active.remove(pipe)
+    except BaseException:
+        for process in processes.values():
+            if process.is_alive():
+                process.kill()
+        raise
+    finally:
+        for pipe, process in processes.items():
+            pipe.close()
+            process.join()
+            process.close()
+    return accepted, outputs
 
 
 def stream_packed_text(
@@ -283,16 +370,18 @@ def stream_packed_text(
     else:
         prepare_workers()
         shared_text = None
-        inputs = staged_inputs
     max_groups = (rows + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
     workers = min(max_workers, max_groups)
     logger.info("Streaming %d Parquet documents through %d ordered packing workers", rows, workers)
-    if shared_text is None:
+    if staged_inputs is not None:
         logger.info("Parquet reader process feeds ordered Arrow groups to packing workers")
-    else:
+        accepted, outputs = _pack_staged_groups(
+            staged_inputs, encoder, eos_token_id, config.max_length, scratch, workers
+        )
+    elif workers:
+        assert shared_text is not None
         logger.info("Shared %.1f MiB of prefetched text with packing workers", shared_text.nbytes / 1024**2)
-    pending = set()
-    if workers:
+        pending = set()
         with ProcessPoolExecutor(
             max_workers=workers,
             mp_context=multiprocessing.get_context("fork"),

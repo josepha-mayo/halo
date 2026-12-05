@@ -1,6 +1,5 @@
 """Keep stock fallback tokenization independent of the native encoder's startup."""
 
-import gc
 import multiprocessing
 import os
 import secrets
@@ -33,8 +32,6 @@ def _answer(conn: Connection, tokenizer, texts: list[str]) -> None:
 
 
 def _serve(listener: Listener, ready: Connection, asset: tuple[Path, str, dict]) -> None:
-    # Only objects created by this short-lived worker need cyclic collection.
-    gc.freeze()
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     with listener, ready:
         try:

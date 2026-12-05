@@ -1,6 +1,7 @@
 """The local Parquet bake preserves ordered BFD groups and the standard artifact."""
 
 import multiprocessing
+import os
 
 import numpy as np
 import pyarrow as pa
@@ -94,6 +95,20 @@ def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, mo
     )
     assert saved["metadata"].total_train_examples == len(want)
     assert load_from_disk(str(output))["train"][:] == got[:]
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="Packing workers use fork.")
+@pytest.mark.parametrize("abrupt", [False, True])
+def test_staged_worker_failure_reaches_coordinator(tmp_path, monkeypatch, abrupt):
+    def fail(*args):
+        if abrupt:
+            os._exit(17)
+        raise ValueError("Invalid test group")
+
+    monkeypatch.setattr(stream_parquet, "_write_group", fail)
+    message = "exited before completing" if abrupt else "Invalid test group"
+    with pytest.raises(RuntimeError, match=message):
+        stream_parquet._pack_staged_groups(iter((tmp_path / "input.arrow",)), _TestEncoder(), 0, 32, str(tmp_path), 2)
 
 
 def test_streaming_preserves_other_parquet_column_interpretations(tmp_path):
