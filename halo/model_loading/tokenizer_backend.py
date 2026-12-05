@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -51,11 +51,6 @@ _QWEN3_TOKENIZER_FILES = {
 # This audited alphabet is NFC as a whole: no combining marks or canonical composition pairs.
 # U+2000 and U+2001 normalize to other spaces. '<' is the added-token prefix.
 QWEN3_FALLBACK_CHARS = re.compile(r"[^\x00-\x3b\x3d-\xff\u2002-\u206f\u20a0-\u20cf]")
-QWEN3_ARROW_FALLBACK = re.sub(
-    r"\\u([0-9a-f]{4})|\\x([0-9a-f]{2})",
-    lambda match: r"\x{" + (match[1] or match[2]) + "}",
-    QWEN3_FALLBACK_CHARS.pattern,
-)
 
 
 def encode_raw_text_batch(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[int]]:
@@ -66,9 +61,15 @@ def encode_raw_text_batch(tokenizer: PreTrainedTokenizer, texts: list[str]) -> l
 class QwenRawTextEncoder:
     """Accelerate audited Qwen document batches and retain HF semantics for other inputs."""
 
-    def __init__(self, tokenizer: PreTrainedTokenizer, backend_json: str | None = None):
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizer | None,
+        backend_json: str | None = None,
+        stock_encode: Callable[[list[str]], list[list[int]]] | None = None,
+    ):
         self._tokenizer = tokenizer
         self._backend_json = backend_json
+        self._stock_encode = stock_encode
         self._encoder = None
         self._serial_documents = False
 
@@ -77,6 +78,7 @@ class QwenRawTextEncoder:
 
     @property
     def hf_tokenizer(self) -> PreTrainedTokenizer:
+        assert self._tokenizer is not None
         return self._tokenizer
 
     @property
@@ -127,11 +129,13 @@ class QwenRawTextEncoder:
 
     def encode_stock(self, texts: list[str]) -> list[list[int]]:
         """Encode fallback documents with the stock tokenizer."""
+        if self._stock_encode is not None:
+            return self._stock_encode(texts)
         if self._serial_documents:
-            backend = self._tokenizer.backend_tokenizer
+            backend = self.hf_tokenizer.backend_tokenizer
             if backend.padding is None and backend.truncation is None:
                 return [item.ids for item in backend.encode_batch_fast(texts, add_special_tokens=False)]
-        return encode_raw_text_batch(self._tokenizer, texts)
+        return encode_raw_text_batch(self.hf_tokenizer, texts)
 
     def __call__(self, texts: list[str]) -> list[list[int]]:
         """Select the backend per document and restore the original order."""

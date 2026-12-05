@@ -22,6 +22,7 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits, preprocess_dataset
+from halo.data.preprocessed.qwen_stock_worker import start_qwen_split_tokenizers
 from halo.data.preprocessed.stream_parquet import open_stream_parquet, stage_parquet_inputs, stream_packed_text
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
@@ -288,8 +289,11 @@ def bake(
             stack.enter_context(scratch_dataset_maps(scratch))
             staged_inputs = stack.enter_context(stage_parquet_inputs(parquet, config, scratch))
             logger.info("Loading tokenizer from %s", config.model_name_or_path)
-            encoder = load_local_qwen_raw_text_encoder(*asset)
-            tokenizer_or_processor = encoder.hf_tokenizer
+            if sys.platform == "linux":
+                encoder, tokenizer_or_processor = stack.enter_context(start_qwen_split_tokenizers(asset))
+            else:
+                encoder = load_local_qwen_raw_text_encoder(*asset)
+                tokenizer_or_processor = encoder.hf_tokenizer
         else:
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
             encoder = resolve_qwen_raw_text_encoder(tokenizer_or_processor) if parquet is not None else None

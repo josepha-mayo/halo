@@ -7,7 +7,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from halo.model_loading.tokenizer_backend import QWEN3_ARROW_FALLBACK, QWEN3_FALLBACK_CHARS, QwenRawTextEncoder
+from halo.model_loading.qwen_unicode_guard import QWEN3_UNICODE9_FALLBACK
+from halo.model_loading.tokenizer_backend import QWEN3_FALLBACK_CHARS, QwenRawTextEncoder
 
 _QWEN_WORD_BOUNDARY = re.compile(r"(?<=[A-Za-z0-9]) (?=[A-Za-z0-9])")
 _BOUNDARY_WINDOW = 256
@@ -224,7 +225,7 @@ def _encode_arrow_strings(values: pa.Array, encoder: QwenRawTextEncoder) -> list
 
 def pack_arrow_bfd(group: pa.Array, encoder: QwenRawTextEncoder, eos_id: int, capacity: int) -> pa.Table:
     """Route Arrow documents without materializing audited text and write their tokens in packed order."""
-    needs_stock = pc.match_substring_regex(group, QWEN3_ARROW_FALLBACK).to_numpy(zero_copy_only=False)
+    needs_stock = pc.match_substring_regex(group, QWEN3_UNICODE9_FALLBACK).to_numpy(zero_copy_only=False)
     native_rows = np.flatnonzero(~needs_stock)
     stock_rows = np.flatnonzero(needs_stock)
     lengths = np.empty(len(group), dtype=np.int32)
