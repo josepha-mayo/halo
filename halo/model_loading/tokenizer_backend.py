@@ -12,7 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
-from tokenizers import Regex, decoders, pre_tokenizers
+from tokenizers import Regex, Tokenizer, decoders, pre_tokenizers
 from transformers import AddedToken, Qwen2Tokenizer
 from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
 
@@ -64,7 +64,7 @@ class QwenRawTextEncoder:
     def __init__(
         self,
         tokenizer: PreTrainedTokenizer | None,
-        backend_json: str | None = None,
+        backend_json: str | bytes | None = None,
         stock_encode: Callable[[list[str]], list[list[int]]] | None = None,
     ):
         self._tokenizer = tokenizer
@@ -164,7 +164,7 @@ def _qwen_raw_text_runtime_supported() -> bool:
     )
 
 
-def read_local_qwen_tokenizer_files(model_path: str) -> tuple[Path, str, dict[str, Any]] | None:
+def read_local_qwen_tokenizer_files(model_path: str) -> tuple[Path, bytes, dict[str, Any]] | None:
     """Read the audited local JSON assets, including the tokenizer configuration."""
     root = Path(model_path)
     if not root.is_dir() or not _qwen_raw_text_runtime_supported():
@@ -184,11 +184,29 @@ def read_local_qwen_tokenizer_files(model_path: str) -> tuple[Path, str, dict[st
             files[name] = data
     except OSError:
         return None
-    return root, files["tokenizer.json"].decode("utf-8"), json.loads(files["tokenizer_config.json"])
+    return root, files["tokenizer.json"], json.loads(files["tokenizer_config.json"])
+
+
+def _configure_qwen_backend(backend: Tokenizer) -> None:
+    # Match Qwen2Tokenizer's reconstructed ByteLevel settings, including its offsets and decoder.
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(PRETOKENIZE_REGEX), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+
+
+def load_local_qwen_stock_backend(source_json: bytes) -> Tokenizer:
+    """Build the stock raw encoder directly from the audited tokenizer JSON."""
+    backend = Tokenizer.from_buffer(source_json)
+    _configure_qwen_backend(backend)
+    return backend
 
 
 def load_local_qwen_raw_text_encoder(
-    root: Path, source_json: str, tokenizer_config: dict[str, Any]
+    root: Path, source_json: bytes, tokenizer_config: dict[str, Any]
 ) -> QwenRawTextEncoder:
     """Load the pinned wrapper directly, preserving its stock backend and raw-token semantics."""
     kwargs = tokenizer_config.copy()
@@ -199,15 +217,7 @@ def load_local_qwen_raw_text_encoder(
     kwargs.pop("tokenizer_class")
     kwargs.pop("add_bos_token")
     tokenizer = Qwen2Tokenizer(tokenizer_file=str(root / "tokenizer.json"), name_or_path=str(root), **kwargs)
-    backend = tokenizer.backend_tokenizer
-    # Match Qwen2Tokenizer's reconstructed ByteLevel settings, including its offsets and decoder.
-    backend.pre_tokenizer = pre_tokenizers.Sequence(
-        [
-            pre_tokenizers.Split(Regex(PRETOKENIZE_REGEX), behavior="isolated", invert=False),
-            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-        ]
-    )
-    backend.decoder = decoders.ByteLevel()
+    _configure_qwen_backend(tokenizer.backend_tokenizer)
     # The verified source JSON differs from the reconstructed backend only in these ByteLevel flags.
     # Gigatoken returns token IDs. It ignores offsets and does no decoding on this path.
     return QwenRawTextEncoder(tokenizer, source_json)

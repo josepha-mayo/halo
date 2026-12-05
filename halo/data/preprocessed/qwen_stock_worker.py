@@ -9,8 +9,10 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from multiprocessing.connection import Client, Connection, Listener
 from pathlib import Path
+from threading import BoundedSemaphore
 
-from halo.model_loading.tokenizer_backend import QwenRawTextEncoder, load_local_qwen_raw_text_encoder
+from halo.hardware import available_cpu_count
+from halo.model_loading.tokenizer_backend import QwenRawTextEncoder, load_local_qwen_stock_backend
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,28 +24,37 @@ class _StockMetadata:
         return self.vocab_size
 
 
-def _answer(conn: Connection, tokenizer, texts: list[str]) -> None:
-    with conn:
-        try:
-            values = tokenizer.encode_batch_fast(texts, add_special_tokens=False)
-            conn.send((True, [value.ids for value in values]))
-        except Exception as exc:
-            conn.send((False, str(exc)))
+def _answer(conn: Connection, tokenizer, texts: list[str], limit: BoundedSemaphore) -> None:
+    with conn, suppress(EOFError, BrokenPipeError, ConnectionResetError):
+        while True:
+            try:
+                with limit:
+                    values = tokenizer.encode_batch_fast(texts, add_special_tokens=False)
+                    result = [value.ids for value in values]
+            except Exception as exc:
+                conn.send((False, str(exc)))
+                return
+            conn.send((True, result))
+            texts = conn.recv()
 
 
-def _serve(listener: Listener, ready: Connection, asset: tuple[Path, str, dict]) -> None:
+def _serve(listener: Listener, ready: Connection, asset: tuple[Path, bytes, dict]) -> None:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     with listener, ready:
         try:
-            tokenizer = load_local_qwen_raw_text_encoder(*asset).hf_tokenizer
-            backend = tokenizer.backend_tokenizer
+            _, source_json, config = asset
+            backend = load_local_qwen_stock_backend(source_json)
             backend.no_padding()
             backend.no_truncation()
-            ready.send((True, _StockMetadata(tokenizer.eos_token_id, len(tokenizer))))
+            eos_id = backend.token_to_id(config["eos_token"])
+            if eos_id is None:
+                raise ValueError("The audited Qwen fallback tokenizer lacks its EOS token.")
+            ready.send((True, _StockMetadata(eos_id, backend.get_vocab_size(with_added_tokens=True))))
         except Exception as exc:
             ready.send((False, str(exc)))
             return
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        limit = BoundedSemaphore(4)
+        with ThreadPoolExecutor(max_workers=available_cpu_count()) as pool:
             while True:
                 conn = listener.accept()
                 try:
@@ -54,27 +65,37 @@ def _serve(listener: Listener, ready: Connection, asset: tuple[Path, str, dict])
                 if texts is None:
                     conn.close()
                     return
-                pool.submit(_answer, conn, backend, texts)
+                pool.submit(_answer, conn, backend, texts, limit)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Fallback:
     address: str
     key: bytes
+    connection: Connection | None = None
 
     def __call__(self, texts: list[str]) -> list[list[int]]:
-        with Client(self.address, family="AF_UNIX", authkey=self.key) as conn:
+        if self.connection is None:
+            self.connection = Client(self.address, family="AF_UNIX", authkey=self.key)
+        conn = self.connection
+        try:
             conn.send(texts)
             if not conn.poll(30):
                 raise RuntimeError("The Qwen stock tokenizer worker did not respond.")
             ok, result = conn.recv()
-        if not ok:
-            raise RuntimeError(f"The Qwen stock tokenizer worker failed: {result}")
+            if not ok:
+                raise RuntimeError(f"The Qwen stock tokenizer worker failed: {result}")
+        except BaseException:
+            conn.close()
+            self.connection = None
+            raise
         return result
 
 
 @contextmanager
-def start_qwen_split_tokenizers(asset: tuple[Path, str, dict]) -> Iterator[tuple[QwenRawTextEncoder, _StockMetadata]]:
+def start_qwen_split_tokenizers(
+    asset: tuple[Path, bytes, dict],
+) -> Iterator[tuple[QwenRawTextEncoder, _StockMetadata]]:
     """Build the exact HF and native tokenizers concurrently on Linux."""
     context = multiprocessing.get_context("fork")
     fallback = _Fallback("\0halo-qwen-" + secrets.token_hex(12), secrets.token_bytes(32))
