@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "RTX 6000 PRO"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 0.801        # elapsed minutes for a clean candidate measure, including public downloads
+  minutes: 0.265        # median candidate launch minutes after the public reference assets are staged
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -72,20 +72,21 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 3757.6
-  value: 39169.6
+  baseline: 3732.3
+  value: 64892.9
   conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
-    per side, base f954f04cc568610049f7ce008da531ad5d620661, gain 10.4242 (+942.42%): the geometric mean of the speedups of
-    the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
-    inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head''s
-    warm-up launch: whole sample 40.8/16.9, 17.3. Seconds the head''s median saves in the clock and from launch to exit: whole
-    sample 24.1/23.9. The head''s warm-up launch in the clock over its measured median: whole sample 1.09. CPU seconds in
-    the clock per pinned CPU and second, the median base/head: whole sample 0.72/0.59 by process tree, 0.72/0.59 by cgroup.'
+    per side, base f954f04cc568610049f7ce008da531ad5d620661, gain 17.3868 (+1638.68%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 41.1/15.9, 16.0. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 25.2/25.2. The head''s warm-up launch in the clock over its measured median: whole sample 1.04. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.72/0.32 by process tree, 0.72/0.32
+    by cgroup.'
   points:
   - label: whole sample
-    baseline: 3757.6
-    value: 39169.6
+    baseline: 3732.3
+    value: 64892.9
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -144,7 +145,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -155,23 +156,24 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: ["https://github.com/marcelroed/gigatoken"]       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["https://github.com/marcelroed/gigatoken", "https://www.unicode.org/Public/17.0.0/ucd/DerivedAge.txt"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: "https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/evidence/direct-publication/result.json", "competition/evidence/direct-publication"]
+artifacts: ["competition/evidence/twenty-x-overlap/result.json", "competition/evidence/twenty-x-overlap"]
 agents: [{name: "Codex", model: "GPT-6"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: >-
-  Stock and candidate medians were 26.613 s and 2.553 s in the scored preparation clock,
-  and 40.8 s and 16.9 s from launch to exit. The candidate scored 10.424x on the unchanged
+  Stock and candidate medians were 26.793 s and 1.541 s in the scored preparation clock,
+  and 41.1 s and 15.9 s from launch to exit. The candidate scored 17.387x on the unchanged
   Qwen3 reference row. All six timed repeats shared packed SHA-256
   67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee
   over 22,199 packed rows and 90,590,358 input tokens from 100,000 documents.
-  The measured implementation is 2232ee1bc1fab44b9cc66e3bbb3ed8abdde08619.
-  Stock-image rerun steps are in competition/RERUN.md. The separate candidate check
-  took 48.035 s end to end from empty cache and scratch, with 2.653 s in the scored clock.
+  The measured implementation is 5c21cf60eeab4a495194dd5701b701f011e43bdd.
+  Stock-image rerun steps are in competition/RERUN.md. The same-job comparison used the
+  official public downloads and a fresh checkout for each revision.
+
 limitations: >-
   Measured single-file local Parquet preparation with the audited Qwen3 tokenizer,
   best-fit-decreasing packing and 16 pinned CPU workers. The measured path stages
