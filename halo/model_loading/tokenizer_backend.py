@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Iterable
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -16,7 +17,6 @@ from transformers import AddedToken, Qwen2Tokenizer
 from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
 
 if TYPE_CHECKING:
-    import awkward as ak
     import numpy as np
     from transformers import PreTrainedTokenizer
 
@@ -70,6 +70,7 @@ class QwenRawTextEncoder:
         self._tokenizer = tokenizer
         self._backend_json = backend_json
         self._encoder = None
+        self._serial_documents = False
 
     def __reduce__(self):
         return type(self), (self._tokenizer,)
@@ -102,24 +103,34 @@ class QwenRawTextEncoder:
                 self._backend_json = None
 
     def prepare_for_fork(self) -> None:
-        """Initialize the serial encoder and its vocabulary cache once for forked packing workers."""
+        """Prepare the model, using its existing vocabulary cache in each forked worker."""
         self.prepare()
-        self._encoder.encode_batch([""], parallel=False)
+        self._serial_documents = True
 
-    def encode_bulk_buffers(self, values: ak.Array) -> tuple[np.ndarray, np.ndarray]:
-        """Encode audited string buffers and return offsets and contiguous IDs."""
+    def encode_bulk_documents(self, texts: Iterable[str | bytes]) -> list[np.ndarray]:
+        """Encode each audited document using the native prototype's vocabulary cache."""
         self.prepare()
-        layout = self._encoder.encode_batch(values, parallel=False).layout
-        return layout.offsets.data, layout.content.data
+        return [self._encoder.encode(text) for text in texts]
 
     def encode_bulk_flat(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
         """Return native document offsets and contiguous IDs for eligible text."""
         self.prepare()
+        if self._serial_documents:
+            import numpy as np  # noqa: PLC0415
+
+            rows = self.encode_bulk_documents(texts)
+            offsets = np.zeros(len(rows) + 1, dtype=np.int64)
+            np.cumsum([len(row) for row in rows], out=offsets[1:])
+            return offsets, np.concatenate(rows) if rows else np.empty(0, dtype=np.uint32)
         layout = self._encoder.encode_batch(texts, parallel=False).layout
         return layout.offsets.data, layout.content.data
 
     def encode_stock(self, texts: list[str]) -> list[list[int]]:
-        """Encode documents through the stock HF path."""
+        """Encode fallback documents with the stock tokenizer."""
+        if self._serial_documents:
+            backend = self._tokenizer.backend_tokenizer
+            if backend.padding is None and backend.truncation is None:
+                return [item.ids for item in backend.encode_batch_fast(texts, add_special_tokens=False)]
         return encode_raw_text_batch(self._tokenizer, texts)
 
     def __call__(self, texts: list[str]) -> list[list[int]]:

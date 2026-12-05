@@ -210,20 +210,16 @@ def pack_bfd_documents(tokens: pa.ListArray, capacity: int) -> pa.Table:
     return _packed_table(values, doc_dest_lengths, doc_dest_offsets, bin_doc_offsets)
 
 
-def _encode_arrow_strings(values: pa.Array, encoder: QwenRawTextEncoder) -> tuple[np.ndarray, np.ndarray]:
-    # This optional dependency is initialized inside the measured packing path before workers fork.
-    import awkward as ak  # noqa: PLC0415
-
+def _encode_arrow_strings(values: pa.Array, encoder: QwenRawTextEncoder) -> list[np.ndarray]:
     _, offsets_buffer, bytes_buffer = values.buffers()
     offset_type = np.int64 if pa.types.is_large_string(values.type) else np.int32
     offsets = np.frombuffer(
         offsets_buffer, dtype=offset_type, count=len(values) + 1, offset=values.offset * np.dtype(offset_type).itemsize
-    ).astype(np.int64, copy=False)
-    chars = ak.contents.NumpyArray(np.frombuffer(bytes_buffer, dtype=np.uint8), parameters={"__array__": "char"})
-    strings = ak.Array(
-        ak.contents.ListOffsetArray(ak.index.Index64(offsets), chars, parameters={"__array__": "string"})
     )
-    return encoder.encode_bulk_buffers(strings)
+    chars = memoryview(bytes_buffer)
+    return encoder.encode_bulk_documents(
+        bytes(chars[left:right]) for left, right in zip(offsets[:-1], offsets[1:], strict=True)
+    )
 
 
 def pack_arrow_bfd(group: pa.Array, encoder: QwenRawTextEncoder, eos_id: int, capacity: int) -> pa.Table:
@@ -234,8 +230,8 @@ def pack_arrow_bfd(group: pa.Array, encoder: QwenRawTextEncoder, eos_id: int, ca
     lengths = np.empty(len(group), dtype=np.int32)
     if len(native_rows):
         native = pc.filter(group, pa.array(~needs_stock)) if len(stock_rows) else group
-        native_offsets, native_ids = _encode_arrow_strings(native, encoder)
-        native_lengths = np.diff(native_offsets)
+        native_ids = _encode_arrow_strings(native, encoder)
+        native_lengths = np.fromiter((len(ids) for ids in native_ids), dtype=np.int32, count=len(native_ids))
         native_kept = np.minimum(native_lengths, capacity)
         needs_eos = native_lengths < capacity
         lengths[native_rows] = native_kept + needs_eos
@@ -253,8 +249,8 @@ def pack_arrow_bfd(group: pa.Array, encoder: QwenRawTextEncoder, eos_id: int, ca
     if len(native_rows):
         starts = destination[native_rows]
         values[starts[needs_eos] + native_kept[needs_eos]] = eos_id
-        for start, count, left in zip(starts, native_kept, native_offsets[:-1], strict=True):
-            values[start : start + count] = native_ids[left : left + count]
+        for start, count, ids in zip(starts, native_kept, native_ids, strict=True):
+            values[start : start + count] = ids[:count]
     if len(stock_rows):
         for start, left, right in zip(destination[stock_rows], stock_offsets[:-1], stock_offsets[1:], strict=True):
             values[start : start + right - left] = stock_ids[left:right]
