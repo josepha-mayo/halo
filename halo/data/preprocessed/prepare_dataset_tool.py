@@ -276,7 +276,9 @@ def bake(
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
     with contextlib.ExitStack() as stack:
-        parquet = open_stream_parquet(args.input, config, args.test_size) if local_output else None
+        parquet = (
+            open_stream_parquet(args.input, config, args.test_size) if local_output and config.pack_sequences else None
+        )
         if parquet is not None:
             stack.callback(parquet.close)
         asset = None

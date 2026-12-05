@@ -186,22 +186,6 @@ def _route_group(group: pa.ChunkedArray) -> tuple[pa.ChunkedArray, tuple[int, ..
     return group, tuple(np.flatnonzero(stock).tolist())
 
 
-def _routed_groups(
-    groups: Iterator[tuple[int, int] | pa.ChunkedArray],
-    workers: int,
-) -> Iterator[tuple[pa.ChunkedArray, tuple[int, ...]]]:
-    """Scan fallback rows concurrently while retaining source order."""
-    with ThreadPoolExecutor(max_workers=workers) as routes:
-        pending = deque()
-        for group in groups:
-            assert isinstance(group, pa.ChunkedArray)
-            pending.append(routes.submit(_route_group, group))
-            if len(pending) == 2 * workers:
-                yield pending.popleft().result()
-        for result in pending:
-            yield result.result()
-
-
 def _stage_parquet_inputs(
     parquet: pq.ParquetFile,
     text_column: str,
@@ -214,25 +198,57 @@ def _stage_parquet_inputs(
 ) -> None:
     """Decode Arrow outside the tokenizer's interpreter and stage source-order packing groups."""
     free = list(range(slot_count))
+
+    def stage(group: pa.ChunkedArray, index: int, slot: int) -> Path | SharedText:
+        # The thread owns this slot until its result is handed to the consumer.
+        # Arrow scans and NumPy copies release the GIL. The reader can decode
+        # the next window during both operations.
+        _, stock_rows = _route_group(group)
+        shared = share_text(group, storage, slot, stock_rows)
+        if shared is not None:
+            return shared
+        path = Path(scratch) / f"text-{index:06d}.arrow"
+        _stage_group(group, path)
+        return path
+
+    pending = deque()
+
+    def publish() -> bool:
+        slot, task = pending.popleft()
+        payload = task.result()
+        if isinstance(payload, Path):
+            free.append(slot)
+        return _put_group(records, stopped, ("group", payload))
+
     try:
         prefix = pa.chunked_array([], type=parquet.schema_arrow.field(text_column).type)
         groups = _ordered_groups(
             prefix, _accepted_batches(parquet, text_column, page_workers=min(4, available_cpu_count()))
         )
-        with closing(groups), closing(_routed_groups(groups, min(4, available_cpu_count()))) as routed:
-            for index, (group, stock_rows) in enumerate(routed):
+        workers = max(1, min(8, available_cpu_count() // 2))
+        with closing(groups), ThreadPoolExecutor(max_workers=workers) as pool:
+            for index, group in enumerate(groups):
+                assert isinstance(group, pa.ChunkedArray)
                 if stopped.is_set():
                     return
                 while released.poll():
                     free.append(released.recv())
-                shared = share_text(group, storage, free[-1], stock_rows) if free else None
-                if shared is not None:
-                    free.pop()
-                    payload = shared
-                else:
-                    payload = Path(scratch) / f"text-{index:06d}.arrow"
-                    _stage_group(group, payload)
-                if not _put_group(records, stopped, ("group", payload)):
+                # Drain outstanding results before waiting for a returned slot.
+                # This bounds memory even when downstream workers are slower.
+                while not free:
+                    if pending:
+                        if not publish():
+                            return
+                    elif released.poll(0.05):
+                        free.append(released.recv())
+                    elif stopped.is_set():
+                        return
+                slot = free.pop()
+                pending.append((slot, pool.submit(stage, group, index, slot)))
+                if (len(pending) >= workers * 2 or pending[0][1].done()) and not publish():
+                    return
+            while pending:
+                if not publish():
                     return
         _put_group(records, stopped, ("done", None))
     except Exception:
@@ -519,6 +535,10 @@ def stream_packed_text(
         shared_text = None
     max_groups = (rows + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS
     workers = min(max_workers, max_groups)
+    if staged_inputs is not None:
+        # Dispatch reads one task ahead of the active workers. Reserve a
+        # slot for it even on hosts with more CPUs than shared buffers.
+        workers = min(workers, MAX_TEXT_SLOTS - 1)
     logger.info("Streaming %d Parquet documents through %d ordered packing workers", rows, workers)
     if staged_inputs is not None:
         logger.info("Parquet reader process feeds ordered Arrow groups to packing workers in shared buffers")
