@@ -66,10 +66,12 @@ class QwenRawTextEncoder:
         tokenizer: PreTrainedTokenizer | None,
         backend_json: str | bytes | None = None,
         stock_encode: Callable[[list[str]], list[list[int]]] | None = None,
+        stock_finish: Callable[[], None] | None = None,
     ):
         self._tokenizer = tokenizer
         self._backend_json = backend_json
         self._stock_encode = stock_encode
+        self._stock_finish = stock_finish
         self._encoder = None
         self._serial_documents = False
 
@@ -108,6 +110,11 @@ class QwenRawTextEncoder:
         """Prepare the model, using its existing vocabulary cache in each forked worker."""
         self.prepare()
         self._serial_documents = True
+
+    def finish_stock_requests(self) -> None:
+        """Let the stock tokenizer start shutting down once all batches have completed."""
+        if self._stock_finish is not None:
+            self._stock_finish()
 
     def encode_bulk_documents(self, texts: Iterable[str | bytes]) -> list[np.ndarray]:
         """Encode each audited document using the native prototype's vocabulary cache."""

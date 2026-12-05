@@ -2,11 +2,13 @@
 
 # Hugging Face's NFC table uses Unicode 9. Permit assigned BMP scalars up to that
 # version and use fallback for later assignments or possible added-token markers.
+# All added tokens in the hash-pinned tokenizer are literal and start with
+# "<|", "<t", or "</t". Other occurrences of "<" are ordinary text.
 # Source: https://www.unicode.org/Public/17.0.0/ucd/DerivedAge.txt
 # Unicode License: https://www.unicode.org/license.txt
 # The RE2 character class lists rejected scalars, including codepoints above the BMP.
 QWEN3_UNICODE9_FALLBACK = (
-    r"[<\x{378}-\x{379}\x{380}-\x{383}\x{38b}\x{38d}\x{3a2}\x{530}\x{557}-\x{558}\x{560}\x{588}"
+    r"[\x{378}-\x{379}\x{380}-\x{383}\x{38b}\x{38d}\x{3a2}\x{530}\x{557}-\x{558}\x{560}\x{588}"
     r"\x{58b}-\x{58c}\x{590}\x{5c8}-\x{5cf}\x{5eb}-\x{5ef}\x{5f5}-\x{5ff}\x{61d}\x{70e}"
     r"\x{74b}-\x{74c}\x{7b2}-\x{7bf}\x{7fb}-\x{7ff}\x{82e}-\x{82f}\x{83f}\x{85c}-\x{85d}"
     r"\x{85f}-\x{89f}\x{8b5}\x{8be}-\x{8d3}\x{984}\x{98d}-\x{98e}\x{991}-\x{992}\x{9a9}\x{9b1}"
@@ -59,5 +61,5 @@ QWEN3_UNICODE9_FALLBACK = (
     r"\x{fb42}\x{fb45}\x{fbc2}-\x{fbd2}\x{fd40}-\x{fd4f}\x{fd90}-\x{fd91}\x{fdc8}-\x{fdcf}"
     r"\x{fdfe}-\x{fdff}\x{fe1a}-\x{fe1f}\x{fe53}\x{fe67}\x{fe6c}-\x{fe6f}\x{fe75}\x{fefd}-\x{fefe}"
     r"\x{ff00}\x{ffbf}-\x{ffc1}\x{ffc8}-\x{ffc9}\x{ffd0}-\x{ffd1}\x{ffd8}-\x{ffd9}\x{ffdd}-\x{ffdf}"
-    r"\x{ffe7}\x{ffef}-\x{fff8}\x{10000}-\x{10ffff}]"
+    r"\x{ffe7}\x{ffef}-\x{fff8}\x{10000}-\x{10ffff}]|<(?:\||/?t)"
 )

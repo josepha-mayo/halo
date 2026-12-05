@@ -73,6 +73,7 @@ class _Fallback:
     address: str
     key: bytes
     connection: Connection | None = None
+    stopping: bool = False
 
     def __call__(self, texts: list[str]) -> list[list[int]]:
         if self.connection is None:
@@ -91,6 +92,13 @@ class _Fallback:
             raise
         return result
 
+    def finish(self) -> None:
+        if self.stopping:
+            return
+        self.stopping = True
+        with suppress(OSError, EOFError), Client(self.address, family="AF_UNIX", authkey=self.key) as conn:
+            conn.send(None)
+
 
 @contextmanager
 def start_qwen_split_tokenizers(
@@ -105,7 +113,7 @@ def start_qwen_split_tokenizers(
         process.start()
     send.close()
     try:
-        encoder = QwenRawTextEncoder(None, asset[1], stock_encode=fallback)
+        encoder = QwenRawTextEncoder(None, asset[1], stock_encode=fallback, stock_finish=fallback.finish)
         encoder.prepare_for_fork()
         if not receive.poll(30):
             raise RuntimeError("The Qwen stock tokenizer worker did not start.")
@@ -116,8 +124,7 @@ def start_qwen_split_tokenizers(
     finally:
         receive.close()
         if process.is_alive():
-            with suppress(OSError, EOFError), Client(fallback.address, family="AF_UNIX", authkey=fallback.key) as conn:
-                conn.send(None)
+            fallback.finish()
         process.join(timeout=1)
         if process.is_alive():
             process.kill()

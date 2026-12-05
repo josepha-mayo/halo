@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+from mmap import mmap
 
 import numpy as np
 import pyarrow as pa
@@ -14,6 +15,7 @@ from halo.data.preprocessed import stream_encoded_lists, stream_parquet
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.parquet_page_batches import MappedTextParquet, parallel_text_batches
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits
+from halo.data.preprocessed.stream_parquet_buffers import TEXT_SLOT_BYTES, share_text
 
 
 def _ids(text):
@@ -153,6 +155,17 @@ def test_parallel_parquet_pages_preserve_nulls_text_and_order(tmp_path, version,
         batches = parallel_text_batches(parquet, "words", workers=3)
         assert batches is not None
         assert pa.concat_arrays(list(batches)).equals(table["words"].chunk(0))
+
+
+@pytest.mark.parametrize("data_type", [pa.string(), pa.large_string()])
+def test_shared_parquet_slot_rebases_sliced_chunks(data_type):
+    first = pa.array(["ignored", "ćafé", "second", "after"], type=data_type).slice(1, 2)
+    second = pa.array(["before", "別", "a little longer"], type=data_type).slice(1)
+    group = pa.chunked_array([first, second])
+    with mmap(-1, TEXT_SLOT_BYTES) as slot:
+        descriptor = share_text(group, slot, 0)
+        assert descriptor is not None
+        assert descriptor.read(slot).equals(group.combine_chunks())
 
 
 if __name__ == "__main__":
