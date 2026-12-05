@@ -89,7 +89,9 @@ def test_streaming_pack_keeps_accepted_groups_and_standard_artifact(tmp_path, mo
     assert got[:]["seq_lengths"] == want[:]["seq_lengths"]
 
     output = tmp_path / "out"
-    saved = finalize_preprocessed_splits({"train": got}, _TestTokenizer(), cfg, str(output))
+    saved = finalize_preprocessed_splits(
+        {"train": got}, _TestTokenizer(), cfg, str(output), reuse_packed_arrow=input_mode == "reader_process"
+    )
     assert saved["metadata"].total_train_examples == len(want)
     assert load_from_disk(str(output))["train"][:] == got[:]
 

@@ -298,9 +298,9 @@ def bake(
             if staged_inputs is None:
                 stack.enter_context(scratch_dataset_maps(scratch))
             train = stream_packed_text(parquet, encoder, config, eos_token_id, scratch, staged_inputs=staged_inputs)
-            metadata = finalize_preprocessed_splits({"train": train}, tokenizer_or_processor, config, output_dir)[
-                "metadata"
-            ]
+            metadata = finalize_preprocessed_splits(
+                {"train": train}, tokenizer_or_processor, config, output_dir, reuse_packed_arrow=True
+            )["metadata"]
         else:
             dataset = load_input_dataset(args)
             require_declared_columns(dataset, config, args.input)

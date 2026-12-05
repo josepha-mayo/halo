@@ -1,8 +1,11 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import json
 import logging
 import os
+import shutil
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from datasets import Dataset, DatasetDict
@@ -160,8 +163,51 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
     return has_pixels
 
 
+def _save_packed_arrow(splits: dict[str, Dataset], output_dir: str) -> bool:
+    """Publish the packer's existing Arrow streams in standard DatasetDict layout."""
+    if set(splits) != {"train"}:
+        return False
+    train = splits["train"]
+    source_files = [Path(item["filename"]) for item in train.cache_files]
+    if not source_files:
+        return False
+    DatasetDict({"train": train.select([])}).save_to_disk(output_dir)
+    folder = Path(output_dir) / "train"
+    state_file = folder / "state.json"
+    if not state_file.is_file():
+        return False
+    state = json.loads(state_file.read_text())
+    empty_files = state.get("_data_files")
+    if not isinstance(empty_files, list) or len(empty_files) > 1 or "_fingerprint" not in state:
+        return False
+    if empty_files:
+        empty = folder / empty_files[0]["filename"]
+        if not empty.is_file():
+            return False
+        empty.unlink()
+    targets = []
+    for index, source in enumerate(source_files):
+        filename = f"data-{index:05d}-of-{len(source_files):05d}.arrow"
+        target = folder / filename
+        try:
+            target.hardlink_to(source)
+        except OSError:
+            shutil.copyfile(source, target)
+        targets.append({"filename": filename})
+    state["_data_files"] = targets
+    state["_fingerprint"] = train._fingerprint
+    state_file.write_text(json.dumps(state, indent=2, sort_keys=True))
+    logger.info("Published %d packed Arrow shards directly", len(source_files))
+    return True
+
+
 def _write_artifact(
-    splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
+    splits: dict[str, Dataset],
+    metadata: PreprocessedDatasetMetadata,
+    config: PreprocessingConfig,
+    output_dir: str,
+    *,
+    reuse_packed_arrow: bool = False,
 ) -> dict[str, ShardIndex] | None:
     """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices."""
     os.makedirs(output_dir, exist_ok=True)
@@ -174,7 +220,7 @@ def _write_artifact(
             shard_indices[split] = index
             write_stamped_sidecar(os.path.join(output_dir, split, SHARD_INDEX_FILE), index)
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
-    else:
+    elif not (reuse_packed_arrow and _save_packed_arrow(splits, output_dir)):
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
         DatasetDict(splits).save_to_disk(output_dir)
 
@@ -218,6 +264,8 @@ def finalize_preprocessed_splits(
     config: PreprocessingConfig,
     output_dir: str | None,
     eos_token_ids: frozenset[int] | None = None,
+    *,
+    reuse_packed_arrow: bool = False,
 ) -> dict[str, Any]:
     """Stamp already prepared splits and save them through the standard dataset artifact writer."""
     tokenizer = resolve_tokenizer(tokenizer_or_processor) if config.is_vlm else tokenizer_or_processor
@@ -245,7 +293,7 @@ def finalize_preprocessed_splits(
     )
     result = {**tokenized, "metadata": metadata}
     if output_dir is not None:
-        shard_indices = _write_artifact(tokenized, metadata, config, output_dir)
+        shard_indices = _write_artifact(tokenized, metadata, config, output_dir, reuse_packed_arrow=reuse_packed_arrow)
         if shard_indices is not None:
             result["shard_indices"] = shard_indices
     return result

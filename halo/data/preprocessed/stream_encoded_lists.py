@@ -74,10 +74,50 @@ def _partition_document_fragments(
 
 
 def encode_bfd_documents(texts: list[str], encoder: QwenRawTextEncoder, eos_id: int, max_length: int) -> pa.ListArray:
-    """Encode accepted documents in order and keep the BFD prefix of each EOS-terminated sequence."""
+    """Encode documents in order, skipping a distant suffix only after proving the kept prefix is complete."""
     if max_length < 1:
         raise ValueError("BFD sequence length must be positive.")
+    cutoff = max(2048, max_length * 11 // 2)
+    candidates = {}
+    for index, text in enumerate(texts):
+        if len(text) <= cutoff:
+            continue
+        boundary = _QWEN_WORD_BOUNDARY.search(text, cutoff, cutoff + _BOUNDARY_WINDOW)
+        if boundary is not None:
+            candidates[index] = text[: boundary.start()]
+    if not candidates:
+        return _encode_bfd_documents(texts, encoder, eos_id, max_length)
 
+    prefix_texts = texts.copy()
+    for index, text in candidates.items():
+        prefix_texts[index] = text
+    packed = _encode_bfd_documents(prefix_texts, encoder, eos_id, max_length)
+    offsets = packed.offsets.to_numpy()
+    ids = packed.values.to_numpy()
+    retry = [
+        index
+        for index in candidates
+        if offsets[index + 1] - offsets[index] < max_length or ids[offsets[index + 1] - 1] == eos_id
+    ]
+    if not retry:
+        return packed
+
+    # A short prefix may have inserted EOS. Retokenize those complete documents and restore their original positions.
+    originals = _encode_bfd_documents([texts[index] for index in retry], encoder, eos_id, max_length)
+    chunks = []
+    start = 0
+    for position, index in enumerate(retry):
+        if index > start:
+            chunks.append(packed.slice(start, index - start))
+        chunks.append(originals.slice(position, 1))
+        start = index + 1
+    if start < len(packed):
+        chunks.append(packed.slice(start))
+    return pa.concat_arrays(chunks)
+
+
+def _encode_bfd_documents(texts: list[str], encoder: QwenRawTextEncoder, eos_id: int, max_length: int) -> pa.ListArray:
+    """Encode accepted documents in order and keep the BFD prefix of each EOS-terminated sequence."""
     fragments, bulk, stock, doc_boundaries = _partition_document_fragments(texts, encoder)
     fragment_lengths = np.empty(len(fragments), dtype=np.int64)
     if bulk:

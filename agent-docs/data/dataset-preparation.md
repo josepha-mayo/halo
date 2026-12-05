@@ -99,7 +99,8 @@ Parquet producer during tokenizer startup. Fork workers share one cold native to
 and consume ordered Arrow groups through a bounded queue. They pack native token
 buffers and write packed Arrow while the next input groups are read. Unsupported text
 fragments fall back to HF at boundaries that preserve Qwen tokenization. The standard
-DatasetDict writer and metadata stamp finalize the artifact.
+DatasetDict layout and metadata stamp finalize the artifact. Local packed Arrow files
+can be linked directly into that layout once all workers finish.
 
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
