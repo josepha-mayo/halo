@@ -31,6 +31,12 @@ def test_audited_arrow_routing_keeps_slices_and_added_token_boundaries(dtype):
     np.testing.assert_array_equal(route_stock(chunks), expected)
 
 
+def test_nfc_guard_routes_decomposed_documents_to_stock_rules():
+    texts = pa.array(["café", "cafe\u0301", "\u1100\u1161", "γ", "\u212b", "plain ASCII"])
+    stock = route_stock(texts)
+    np.testing.assert_array_equal(stock, [False, True, True, False, True, False])
+
+
 @pytest.mark.skipif(ArrowTokenizer is None, reason="Optional native Arrow extension is unavailable.")
 @pytest.mark.parametrize("capacity", [1, 16, 128, 4096, 65536])
 def test_native_layout_preserves_stable_order_and_equal_capacity_ties(capacity):
