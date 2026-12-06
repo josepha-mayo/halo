@@ -1,55 +1,41 @@
-# Reproduce the opt-hf preparation result
+# Reproduce packed data preparation on stock Halo
 
-The reference row is `qwen3-4b-data-processing-cpu16`. It measures preparation on 16 pinned CPUs on a single NVIDIA RTX PRO 6000 host. The stock image is `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`. The reference driver downloads public assets at their recorded revisions.
-
-| Revision | Commit |
-| --- | --- |
-| Stock Halo | `f954f04cc568610049f7ce008da531ad5d620661` |
-| Measured implementation | `d2b265e538a281f7380cd487998f31bd007be362` |
+The official `qwen3-4b-data-processing-cpu16` row uses a pinned 100,000-document FineWeb-Edu sample and 16 CPU workers. Both revisions ran on the same NVIDIA RTX PRO 6000 Blackwell Server Edition host in `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`. The driver downloads the model and dataset from public repositories.
 
 ## Repeat the timed A/B
 
-Clone the submission fork and check out branch `opt-hf-exact-prefix`. Run from its clean checkout with the stock image, an idle host and writable scratch space outside the checkout. The branch contains the stock commit in its history.
+Run these commands inside the stock image with 16 available CPUs and writable scratch. Start with a clean checkout. The comparator runs the stock commit and the measured commit with the same reference settings. It discards one warm-up and scores three interleaved repeats per side.
 
 ```bash
+git clone --single-branch --branch opt-hf-exact-prefix https://github.com/josepha-mayo/halo.git halo-checkout
+cd halo-checkout
+git checkout --detach d6b60c3f2821f8de728f36aba12b75a46a338a15
+export PYTHONPATH="$PWD" HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 scratch=$(mktemp -d)
-docker run --rm --gpus 1 --user "$(id -u):$(id -g)" --entrypoint python \
-  -v "$PWD:/halo-entry" -v "$scratch:/scratch" -w /halo-entry \
-  -e HOME=/scratch -e PYTHONPATH=/halo-entry -e HF_HOME=/scratch/hf \
-  -e HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
-  public.ecr.aws/whitecircle/halo:blackwell-1.3.0 \
-  scripts/benchmarks/reference/compare.py run qwen3-4b-data-processing-cpu16 \
+export HF_HOME="$scratch/hf"
+python scripts/benchmarks/reference/compare.py run qwen3-4b-data-processing-cpu16 \
   --base f954f04cc568610049f7ce008da531ad5d620661 \
-  --root /scratch/reference --out /scratch/ab
+  --root "$scratch/reference" --out "$scratch/ab"
+python scripts/benchmarks/reference/compare.py report "$scratch/ab"
 ```
 
-The driver runs one warm-up and three timed repeats per side using the stock row settings. From the same checkout, render its report against the mounted output.
+To check either revision individually, use its clean checkout and a fresh cache and reference root inside the same image.
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" --entrypoint python \
-  -v "$PWD:/halo-entry" -v "$scratch:/scratch" -w /halo-entry \
-  -e HOME=/scratch -e PYTHONPATH=/halo-entry \
-  public.ecr.aws/whitecircle/halo:blackwell-1.3.0 \
-  scripts/benchmarks/reference/compare.py report /scratch/ab
+python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16 --root "$scratch/reference" --out "$scratch/measure"
 ```
 
-The recorded comparison measured **27.106 s** stock and **1.021 s** optimized in the scored clock, or **26.548×**. The launch-to-exit medians were **41.6 s** and **15.4 s**. The [reference result](evidence/shared-parquet-dispatch/result.json) and [per-repeat summary](evidence/shared-parquet-dispatch/verified-summary.json) contain the checks and timings.
+## Expected output
 
-## Verify the packed artifact on either revision
+| Check | Expected value |
+| --- | --- |
+| Input documents | 100,000 |
+| Output rows | 22,199 |
+| Output tokens | 90,590,358 |
+| Ordered batch SHA-256 | `67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee` |
+| Content SHA-256 | `f96a80787a9fa0b95ae2d88fb1ee81558235df3e703c5043fb928f9cd61f4211` |
+| Reference Parquet SHA-256 | `6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf` |
 
-Run this command once per revision from a clean checkout in the stock image. Give each checkout its own empty reference root and Hugging Face cache. The timed comparison above independently verifies both revisions in one job.
+The measured medians were **26.720 s** stock and **0.524 s** optimized in the scored clock, a **50.992×** speedup. Median launch-to-exit times were **40.8 s** and **14.8 s**. All six timed launches and both warm-ups matched the ordered and content digests.
 
-```bash
-python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
-```
-
-Each `REFERENCE_RESULT` record contains this `batch_digests_sha256`. It hashes the ordered reference batch digests for the published `input_ids` and `seq_lengths`.
-
-```text
-67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee
-```
-
-Both revisions process **100,000** input documents and publish **22,199** packed rows with **90,590,358** input tokens. The canonical sample Parquet SHA-256 is `6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf`.
-
-- [Halo reference benchmark guide](../agent-docs/optimization/reference-benchmarks.md)
-- [Timed Hugging Face job](https://huggingface.co/jobs/josephmayo/6b14614a5f905d98005c389f)
+[Official result](evidence/verified-data-processing/result.json) · [Per-repeat verification](evidence/verified-data-processing/verification.json) · [Benchmark job](https://huggingface.co/jobs/josephmayo/6b14b8f0dccc34da9456248b)

@@ -1,34 +1,9 @@
-# Pipelined Arrow preparation for Qwen3
+# Packed data preparation for Qwen3
 
-- Track opt-hf
-- Model Qwen/Qwen3-4B-Instruct-2507
-- Category data-processing
-- Reference row qwen3-4b-data-processing-cpu16
-- Team lead @josepha-mayo
-- Submission branch [`opt-hf-exact-prefix`](https://github.com/josepha-mayo/halo/tree/opt-hf-exact-prefix)
+Team lead: @josepha-mayo
 
-## What changed
+Judged Halo opt-hf entry. The official 100,000-document row measured **50.992×** on an RTX PRO 6000 host, with scored medians of **26.720 s** stock and **0.524 s** optimized. Both revisions matched the ordered and content hashes across every launch.
 
-For eligible flat Snappy text columns, Arrow decodes bounded Parquet page ranges in parallel. A producer stages ordered groups in reusable shared Arrow buffers during tokenizer startup. Small groups of packing workers fork concurrently, and the coordinator assigns more input as workers finish. Halo initializes the native Qwen3 tokenizer and the Hugging Face fallback in parallel. The workers encode and pack in source order and write the final Arrow shards directly.
+Pipeline Parquet reads, parallel tokenizer initialization, exact native BPE, and stable best-fit-decreasing packing.
 
-## Result
-
-The 100,000-document preparation benchmark rose from 3,689.2 to 97,943.2 rows/s. Median scored time fell from 27.106 to 1.021 seconds, a 26.548× speedup. Three timed launches per side ran with 16 pinned CPUs on an RTX PRO 6000 host. All six produced the ordered packed SHA-256 `67589e2129ce273b4c4fe5f8ac9929d8f921432493d29c87711ccf27cf3023ee`. Median launch-to-exit time fell from 41.6 to 15.4 seconds.
-
-## How to reproduce
-
-```bash
-python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
-```
-
-[Stock-image rerun steps](RERUN.md) · [Reference result](evidence/shared-parquet-dispatch/result.json)
-
-The fast path applies to the audited Qwen3 tokenizer and local Parquet inputs with the measured packing format.
-
-## Builds on
-
-[Gigatoken](https://github.com/marcelroed/gigatoken), included in the stock image. [Unicode character ages](https://www.unicode.org/Public/17.0.0/ucd/DerivedAge.txt) determine the range eligible for native encoding.
-
-## Acknowledgment
-
-- Rules read and accepted by @josepha-mayo, 2026-12-03
+[Stock Halo rerun and exact digests](RERUN.md) · [Official result](evidence/verified-data-processing/result.json) · [Full writeup](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation)
