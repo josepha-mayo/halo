@@ -10,18 +10,25 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 #[derive(Deserialize)]
-struct File {
-    model: ByteLevelModel,
+struct File<'a> {
+    #[serde(borrow)]
+    model: ByteLevelModel<'a>,
 }
 
+#[derive(Deserialize, Eq, Hash, PartialEq)]
+struct TokenText<'a>(#[serde(borrow)] Cow<'a, str>);
+
 #[derive(Deserialize)]
-struct ByteLevelModel {
-    vocab: FxHashMap<String, u32>,
-    merges: Vec<[String; 2]>,
+struct ByteLevelModel<'a> {
+    #[serde(borrow)]
+    vocab: FxHashMap<TokenText<'a>, u32>,
+    #[serde(borrow)]
+    merges: Vec<[TokenText<'a>; 2]>,
 }
 
 fn byte_alphabet() -> [u8; 324] {
@@ -40,7 +47,7 @@ fn byte_alphabet() -> [u8; 324] {
     inverse
 }
 
-fn parse_model(source: &[u8], parallel: bool) -> Result<ByteLevelModel> {
+fn parse_model(source: &[u8], parallel: bool) -> Result<ByteLevelModel<'_>> {
     if parallel {
         use memchr::memmem::{find, rfind};
         let vocab_pattern = b"\"vocab\": ";
@@ -69,27 +76,55 @@ fn load_raw_qwen(source: &[u8], audited_reachable: bool, parallel: bool) -> Resu
     // running BPE at every rank. IDs 0..255 are the underlying byte tokens.
     let model = parse_model(source, parallel)?;
     ensure!(model.vocab.len() == 256 + model.merges.len(), "unexpected vocabulary and merge counts");
-    let inverse = byte_alphabet();
-    let mut bytes = vec![Vec::new(); model.vocab.len()];
+    let mut by_id = vec![""; model.vocab.len()];
     for (key, id) in &model.vocab {
-        let id = *id as usize;
-        ensure!(id < bytes.len() && bytes[id].is_empty() && !key.is_empty(), "invalid token id");
-        for c in key.chars() {
-            let byte = inverse.get(c as usize).ok_or_else(|| eyre::eyre!("invalid byte alphabet"))?;
-            bytes[id].push(*byte);
+        let item = by_id.get_mut(*id as usize).ok_or_else(|| eyre::eyre!("invalid token id"))?;
+        ensure!(item.is_empty() && !key.0.is_empty(), "invalid token id");
+        *item = key.0.as_ref();
+    }
+    let decode = || -> Result<Vec<Arc<[u8]>>> {
+        let inverse = byte_alphabet();
+        let mut vocab = Vec::with_capacity(by_id.len());
+        let mut scratch = Vec::new();
+        for key in &by_id {
+            ensure!(!key.is_empty(), "missing token id");
+            if key.as_bytes().iter().all(|b| (33..=126).contains(b)) {
+                vocab.push(Arc::from(key.as_bytes()));
+                continue;
+            }
+            scratch.clear();
+            for c in key.chars() {
+                let byte = inverse.get(c as usize).ok_or_else(|| eyre::eyre!("invalid byte alphabet"))?;
+                scratch.push(*byte);
+            }
+            vocab.push(Arc::from(scratch.as_slice()));
         }
-    }
-    let mut merges = FxHashMap::with_capacity_and_hasher(model.merges.len(), Default::default());
-    for (rank, [left, right]) in model.merges.iter().enumerate() {
-        let id = rank + 256;
-        let a = model.vocab.get(left).copied().ok_or_else(|| eyre::eyre!("unknown left merge token"))?;
-        let b = model.vocab.get(right).copied().ok_or_else(|| eyre::eyre!("unknown right merge token"))?;
-        let first = &bytes[a as usize];
-        let second = &bytes[b as usize];
-        ensure!(a < id as u32 && b < id as u32 && bytes[id].starts_with(first) && &bytes[id][first.len()..] == second, "invalid merge order");
-        ensure!(merges.insert((TokenId(a), TokenId(b)), TokenId(id as u32)).is_none(), "duplicate merge");
-    }
-    let vocab: Vec<Arc<[u8]>> = bytes.into_iter().map(Arc::from).collect();
+        Ok(vocab)
+    };
+    let merge = || -> Result<FxHashMap<(TokenId, TokenId), TokenId>> {
+        let mut merges = FxHashMap::with_capacity_and_hasher(model.merges.len(), Default::default());
+        for (rank, [left, right]) in model.merges.iter().enumerate() {
+            let id = rank + 256;
+            let a = model.vocab.get(left).copied().ok_or_else(|| eyre::eyre!("unknown left merge token"))?;
+            let b = model.vocab.get(right).copied().ok_or_else(|| eyre::eyre!("unknown right merge token"))?;
+            let (first, second) = (by_id[a as usize], by_id[b as usize]);
+            // The byte alphabet preserves concatenation, so validation can
+            // run before and independently of the decoding into bytes.
+            ensure!(a < id as u32 && b < id as u32 && by_id[id].strip_prefix(first) == Some(second), "invalid merge order");
+            ensure!(merges.insert((TokenId(a), TokenId(b)), TokenId(id as u32)).is_none(), "duplicate merge");
+        }
+        Ok(merges)
+    };
+    let (vocab, merges) = if parallel {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(merge);
+            let vocab = decode();
+            let merges = worker.join().expect("model merge table thread");
+            Ok::<_, eyre::Report>((vocab?, merges?))
+        })?
+    } else {
+        (decode()?, merge()?)
+    };
     let mut tokenizer = Tokenizer::from_halo_tables(merges, vocab, audited_reachable, parallel)?;
     tokenizer.set_pretokenizer_type(PretokenizerType::Qwen2);
     Ok(tokenizer)

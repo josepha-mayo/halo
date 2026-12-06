@@ -37,7 +37,7 @@
      }
  
      /// Shared construction tail ([`Self::new`], [`Self::new_ranked`] and
-@@ -295,30 +295,41 @@
+@@ -295,30 +295,47 @@
          ranked_merges: Option<RankedMerges>,
          vocab: Vec<Arc<[u8]>>,
          byte_remapping: Option<ByteRemapping>,
@@ -53,7 +53,14 @@
 -        let pair_ranks = if ranked_merges.is_none() {
 -            PairRankTable::build(&merges, byte_remapping.as_ref(), vocab.len()).map(Arc::new)
 +        let reverse_vocab = || {
-+            vocab.iter().cloned().zip((0..).map(TokenId::from)).collect()
++            // Halo's audited mode never enables ignore_merges or adds
++            // tokens to this native vocabulary. It uses the explicit
++            // pairs for misses and handles added tokens outside this model.
++            if reachable {
++                HashMap::default()
++            } else {
++                vocab.iter().cloned().zip((0..).map(TokenId::from)).collect()
++            }
 +        };
 +        let pair_table = || {
 +            if ranked_merges.is_none() {
@@ -64,10 +71,9 @@
 +        };
 +        let (vocab_inv, pair_ranks, seeded) = if reachable && parallel {
 +            std::thread::scope(|scope| {
-+                let vocab_thread = scope.spawn(reverse_vocab);
 +                let pair_thread = scope.spawn(pair_table);
 +                let cache = Self::seed_reachable_vocabulary(&vocab);
-+                (vocab_thread.join().expect("vocabulary thread"), pair_thread.join().expect("merge table thread"), Some(cache))
++                (reverse_vocab(), pair_thread.join().expect("merge table thread"), Some(cache))
 +            })
          } else {
 -            None
@@ -99,7 +105,7 @@
          Tokenizer {
              merges: Arc::new(merges),
              pair_ranks,
-@@ -614,7 +625,77 @@
+@@ -614,7 +631,77 @@
          }
  
          let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
