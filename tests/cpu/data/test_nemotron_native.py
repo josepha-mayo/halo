@@ -16,8 +16,10 @@ def test_native_nemotron_applies_explicit_merge_ranks(tmp_path):
     vocab["ab"], vocab["bc"] = 256, 257
     stock = Tokenizer(models.BPE(vocab, [("b", "c"), ("a", "b")], ignore_merges=True))
     stock.pre_tokenizer = pre_tokenizers.Sequence(
-        [pre_tokenizers.Split(Regex(_PATTERN), behavior="isolated"),
-         pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)]
+        [
+            pre_tokenizers.Split(Regex(_PATTERN), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
     )
     stock.add_special_tokens(["[e]", "[e]x", "<EOF>"])
     model_asset = tmp_path / "tokenizer.json"

@@ -1,0 +1,31 @@
+{
+  "tokenize_s": 27.16,
+  "load_s": 8.778,
+  "cpu_seconds": 38.028,
+  "cgroup_cpu_seconds": null,
+  "cgroup_outside_run": [
+    3812,
+    3928,
+    4198,
+    4302,
+    4316,
+    4317,
+    4322,
+    4331,
+    6314,
+    550352
+  ],
+  "tokenized_rows": 100000,
+  "total_tokens": 104641092,
+  "tokens_per_second": 3852767.7276360714,
+  "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+  "digest_columns": [
+    "input_ids"
+  ],
+  "digest_block_rows": 256,
+  "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+  "cpus_pinned": [
+    0,
+    1
+  ]
+}
