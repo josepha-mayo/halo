@@ -217,3 +217,7 @@ def test_bounded_continuation_does_not_consume_an_unneeded_suffix():
     assert len(calls) == 2
     consumed = b"".join(calls)
     assert text.encode().startswith(consumed) and len(consumed) < len(text) // 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
