@@ -1,0 +1,12 @@
+{
+  "id": "6b15a9a4dccc34da945a7da8",
+  "stage": "COMPLETED",
+  "message": null,
+  "created_at": "2026-12-06T18:29:56.631Z",
+  "finished_at": "2026-12-06T18:34:22.549Z",
+  "observed_at": "2026-12-06T18:34:29.651Z",
+  "timeout_seconds": 360,
+  "url": "https://huggingface.co/jobs/josephmayo/6b15a9a4dccc34da945a7da8",
+  "observed_elapsed_s": 265.918,
+  "cost_upper_estimate_usd": 0.22916666666666666
+}

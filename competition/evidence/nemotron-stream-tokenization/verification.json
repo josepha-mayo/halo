@@ -1,0 +1,28 @@
+{
+  "base": {
+    "samples_s": [
+      22.209,
+      22.291,
+      23.052
+    ],
+    "median_s": 22.291,
+    "launch_to_exit_s": 37.7
+  },
+  "head": {
+    "samples_s": [
+      0.717,
+      0.728,
+      0.737
+    ],
+    "median_s": 0.728,
+    "launch_to_exit_s": 15.6
+  },
+  "speedup": 30.616297898385906,
+  "pass": true,
+  "digests": {
+    "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+    "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5"
+  },
+  "input_parquet_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+  "weights_loaded": false
+}

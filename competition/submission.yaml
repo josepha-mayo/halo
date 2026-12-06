@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "RTX 6000 PRO"
-  minutes: 0
+  minutes: 0.260
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -72,10 +72,21 @@ result:
   unit: text-tokens/s
   repeats: 3
   seed: null
-  baseline: null
-  value: null
-  conditions: null
-  points: []
+  baseline: 4694232.1
+  value: 143720009.8
+  conditions: 'reference row nemotron-3.5-lightning-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
+    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 30.6163 (+2961.63%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 37.7/15.6, 15.8. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 21.6/22.1. The head''s warm-up launch in the clock over its measured median: whole sample 1.07. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.76/0.45 by process tree, 0.76/0.45
+    by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 4694232.1
+    value: 143720009.8
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -151,9 +162,9 @@ writeup: ""
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/evidence/native-nemotron-tokenization/reference/result.json", "competition/evidence/native-nemotron-tokenization"]
+artifacts: ["competition/evidence/nemotron-stream-tokenization/reference/result.json", "competition/evidence/nemotron-stream-tokenization"]
 agents: [{"name": "Codex", "model": "GPT-6"}]
-notes: "Streaming candidate awaiting the stock reference benchmark."
+notes: "Measured implementation 45fd7f5110335d4708d0b2afbc8a9676f9f2efab. All exact output digests matched."
 limitations: "Measured full-document raw-text tokenization using the pinned Nemotron tokenizer."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

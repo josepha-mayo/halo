@@ -1,0 +1,63 @@
+**Logs for job 6b15a9a4dccc34da945a7da8** (last 160 lines):
+
+/tmp/halo-nemotron.ClSmzNvx/code.bundle: OK
+name, memory.total [MiB]
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB
+[compare] scratch root /tmp/halo-nemotron.ClSmzNvx/reference (from --root)
+[compare] nemotron-3.5-lightning-tokenization-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+/usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
+  _cpu_device_warning()
+{
+ "repo": "HuggingFaceFW/fineweb-edu",
+ "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+ "file": "sample/10BT/000_00000.parquet",
+ "rows": 100000,
+ "columns": [
+  "id",
+  "text"
+ ],
+ "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+ "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5"
+}
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[compare] nemotron-3.5-lightning-tokenization-cpu16 whole sample head in /tmp/halo-nemotron.ClSmzNvx/artifacts/sample/warm-up-head
+[compare] nemotron-3.5-lightning-tokenization-cpu16 whole sample base in /tmp/halo-nemotron.ClSmzNvx/artifacts/sample/warm-up-base
+[compare] nemotron-3.5-lightning-tokenization-cpu16 whole sample base in /tmp/halo-nemotron.ClSmzNvx/artifacts/sample/base-1
+[compare] nemotron-3.5-lightning-tokenization-cpu16 whole sample head in /tmp/halo-nemotron.ClSmzNvx/artifacts/sample/head-1
+[compare] nemotron-3.5-lightning-tokenization-cpu16 whole sample head in /tmp/halo-nemotron.ClSmzNvx/artifacts/sample/head-2
+[compare] nemotron-3.5-lightning-tokenization-cpu16 whole sample base in /tmp/halo-nemotron.ClSmzNvx/artifacts/sample/base-2
+[compare] nemotron-3.5-lightning-tokenization-cpu16 whole sample base in /tmp/halo-nemotron.ClSmzNvx/artifacts/sample/base-3
+[compare] nemotron-3.5-lightning-tokenization-cpu16 whole sample head in /tmp/halo-nemotron.ClSmzNvx/artifacts/sample/head-3
+nemotron-3.5-lightning-tokenization-cpu16: base 70cd62be9e92, head 45fd7f511033
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   4,694,232.1       143,720,009.8   30.616  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 30.616 (+2961.6%, 1 points outside noise)
+[compare] wrote /tmp/halo-nemotron.ClSmzNvx/artifacts/result.json
+nemotron-3.5-lightning-tokenization-cpu16: base 70cd62be9e92, head 45fd7f511033
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   4,694,232.1       143,720,009.8   30.616  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
+gain (geometric mean over 1 of 1 points): 30.616 (+2961.6%, 1 points outside noise)
+
+result:
+  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: text-tokens/s
+  repeats: 3
+  baseline: 4694232.1
+  value: 143720009.8
+  conditions: 'reference row nemotron-3.5-lightning-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
+    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 30.6163 (+2961.63%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 37.7/15.6, 15.8. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 21.6/22.1. The head''s warm-up launch in the clock over its measured median: whole sample 1.07. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.76/0.45 by process tree, 0.76/0.45
+    by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 4694232.1
+    value: 143720009.8
+
+HALO_NEMOTRON_SCORE_COMPLETE
