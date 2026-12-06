@@ -6,6 +6,11 @@ from weakref import ref
 from tokenizers import Regex, normalizers, pre_tokenizers
 from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
 
+try:
+    from halo.model_loading._native_arrow._halo_gigatoken import StockRules
+except (ImportError, OSError):
+    StockRules = None
+
 
 class QwenPretokenizerFallback:
     """Use the stock HF normalizer and split grammar without a second vocabulary."""
@@ -22,6 +27,7 @@ class QwenPretokenizerFallback:
             raise ValueError("Unsupported added-token rules in audited Qwen config.")
         # At a shared position Hugging Face uses the longest added token.
         # All audited entries are literal, without whitespace or word-boundary flags.
+        self.rules = None if StockRules is None else StockRules(PRETOKENIZE_REGEX, list(self.ids.items()))
         self.added = re.compile("|".join(re.escape(s) for s in sorted(self.ids, key=len, reverse=True)))
 
     def _segment(self, text: str) -> list[int]:
@@ -44,4 +50,7 @@ class QwenPretokenizerFallback:
         return ids
 
     def __call__(self, texts: list[str]) -> list[list[int]]:
+        encoder = self._encoder()
+        if self.rules is not None and encoder is not None and encoder.arrow_encoder is not None:
+            return [encoder.arrow_encoder.encode_exact_stock(text, self.rules) for text in texts]
         return [self._encode(text) for text in texts]

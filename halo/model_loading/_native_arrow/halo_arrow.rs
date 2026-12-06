@@ -14,6 +14,71 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use aho_corasick::{AhoCorasick, MatchKind};
+use onig::Regex;
+use unicode_normalization_alignments::UnicodeNormalization;
+
+#[pyclass]
+struct StockRules {
+    found_tokens: AhoCorasick,
+    ids: Vec<u32>,
+    split: Regex,
+}
+
+#[pymethods]
+impl StockRules {
+    #[new]
+    fn new(pattern: &str, added: Vec<(String, u32)>) -> PyResult<Self> {
+        let (tokens, ids): (Vec<_>, Vec<_>) = added.into_iter().unzip();
+        if tokens.is_empty() || tokens.iter().any(String::is_empty) {
+            return Err(PyValueError::new_err("Added token lists must be nonempty"));
+        }
+        let found_tokens = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest)
+            .build(&tokens).map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let split = Regex::new(pattern).map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self { found_tokens, ids, split })
+    }
+}
+
+impl StockRules {
+    fn encode_piece(
+        &self, tokenizer: &mut Tokenizer, source: &str, output: &mut Vec<u32>, limit: usize
+    ) {
+        if source.is_empty() || output.len() >= limit {
+            return;
+        }
+        // Stock NFC exposes alignment operations as part of its iterator.
+        // Only the normalized scalar is needed for token IDs.
+        let normalized = if source.is_ascii() {
+            Cow::Borrowed(source)
+        } else {
+            Cow::Owned(source.nfc().map(|(c, _)| c).collect::<String>())
+        };
+        // We visit every isolated match and the gap before it. The final
+        // sentinel includes the trailing gap after the last match.
+        let spans = self.split.find_iter(&normalized).chain(std::iter::once((normalized.len(), normalized.len())));
+        let pieces = spans.scan(0, |cursor, (left, right)| {
+            let pair = [&normalized.as_bytes()[*cursor..left], &normalized.as_bytes()[left..right]];
+            *cursor = right;
+            Some(pair)
+        }).flatten().filter(|piece| !piece.is_empty()).map(Pretoken);
+        tokenizer.halo_stock_pieces(SpanIter(pieces), output, limit);
+    }
+
+    fn encode(&self, tokenizer: &mut Tokenizer, text: &str, output: &mut Vec<u32>, limit: usize) {
+        let mut cursor = 0;
+        for hit in self.found_tokens.find_iter(text) {
+            self.encode_piece(tokenizer, &text[cursor..hit.start()], output, limit);
+            if output.len() >= limit {
+                return;
+            }
+            output.push(self.ids[hit.pattern().as_usize()]);
+            cursor = hit.end();
+        }
+        self.encode_piece(tokenizer, &text[cursor..], output, limit);
+    }
+}
+
 #[derive(Deserialize)]
 struct File<'a> {
     #[serde(borrow)]
@@ -183,6 +248,13 @@ impl ArrowTokenizer {
         }
         Ok((result_offsets.into_pyarray(py), ids.into_pyarray(py)))
     }
+    #[pyo3(signature = (text, rules, limit=None))]
+    fn encode_exact_stock(&mut self, text: &str, rules: &StockRules, limit: Option<usize>) -> Vec<u32> {
+        let mut output = Vec::new();
+        rules.encode(&mut self.tokenizer, text, &mut output, limit.unwrap_or(usize::MAX));
+        output
+    }
+
     /// Run the existing BPE merges over pieces produced by the stock HF pretokenizer.
     fn encode_pieces<'py>(
         &mut self,
@@ -297,5 +369,6 @@ impl ArrowTokenizer {
 #[pymodule]
 fn _halo_gigatoken(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ArrowTokenizer>()?;
+    module.add_class::<StockRules>()?;
     Ok(())
 }

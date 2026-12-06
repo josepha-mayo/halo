@@ -1,3 +1,53 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -27,6 +27,8 @@
+ sonic-rs = "0.5.8"
+ memchr = "2.8.0"
+ aho-corasick = "1.1"
++onig = { version = "=6.5.1", default-features = false }
++unicode-normalization-alignments = "0.1"
+ serde = { version = "1.0.228", features = ["derive"] }
+ flate2 = "1.1"
+ zstd = "0.13"
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -717,0 +718 @@
++ "onig",
+@@ -728,0 +730 @@
++ "unicode-normalization-alignments",
+@@ -1529,0 +1532,22 @@
++
++[[package]]
++name = "onig"
++version = "6.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "336b9c63443aceef14bea841b899035ae3abe89b7c486aaf4c5bd8aafedac3f0"
++dependencies = [
++ "bitflags",
++ "libc",
++ "once_cell",
++ "onig_sys",
++]
++
++[[package]]
++name = "onig_sys"
++version = "69.9.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1e68317604e77e53b85896388e1a803c1d21b74c899ec9e5e1112db90735edd7"
++dependencies = [
++ "cc",
++ "pkg-config",
++]
+@@ -2334,0 +2359,9 @@
++name = "unicode-normalization-alignments"
++version = "0.1.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "43f613e4fa046e69818dd287fdc4bc78175ff20331479dab6e1b0f98d57062de"
++dependencies = [
++ "smallvec",
++]
++
++[[package]]
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -1,5 +1,6 @@
@@ -49,9 +99,6 @@
 -            .cloned()
 -            .zip((0..).map(TokenId::from))
 -            .collect();
--        let ranked_merges = ranked_merges.map(Arc::new);
--        let pair_ranks = if ranked_merges.is_none() {
--            PairRankTable::build(&merges, byte_remapping.as_ref(), vocab.len()).map(Arc::new)
 +        let reverse_vocab = || {
 +            // Halo's audited mode never enables ignore_merges or adds
 +            // tokens to this native vocabulary. It uses the explicit
@@ -75,11 +122,15 @@
 +                let cache = Self::seed_reachable_vocabulary(&vocab);
 +                (reverse_vocab(), pair_thread.join().expect("merge table thread"), Some(cache))
 +            })
-         } else {
--            None
++        } else {
 +            (reverse_vocab(), pair_table(), None)
-         };
-+        let ranked_merges = ranked_merges.map(Arc::new);
++        };
+         let ranked_merges = ranked_merges.map(Arc::new);
+-        let pair_ranks = if ranked_merges.is_none() {
+-            PairRankTable::build(&merges, byte_remapping.as_ref(), vocab.len()).map(Arc::new)
+-        } else {
+-            None
+-        };
          let mut token_arena = Vec::new();
 -        let pretoken_cache = Self::seeded_pretoken_cache(
 -            &vocab,
@@ -105,7 +156,7 @@
          Tokenizer {
              merges: Arc::new(merges),
              pair_ranks,
-@@ -614,7 +631,77 @@
+@@ -614,7 +631,103 @@
          }
  
          let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
@@ -181,6 +232,32 @@
 +                break;
 +            }
 +        }
++    }
++
++    /// Encode stock regex spans up to the absolute end of this output.
++    pub(crate) fn halo_stock_pieces<'i>(
++        &mut self,
++        mut pretokens: impl PretokenSpans<'i>,
++        out: &mut Vec<u32>,
++        limit: usize,
++    ) {
++        if limit == usize::MAX {
++            self.memoized_encode_flat(pretokens, out);
++            return;
++        }
++        let mut batch = SpanBatch::new();
++        while out.len() < limit {
++            let cache = &self.pretoken_cache;
++            let n = pretokens.fill_spans_keyed(&mut batch, &|h| cache.prefetch_l2(h));
++            if n == 0 {
++                break;
++            }
++            self.probe_emit_chunk(&batch, n, out, |_, _| {});
++            if n < PRETOKEN_CHUNK {
++                break;
++            }
++        }
++        out.truncate(limit);
      }
  
      /// Create a new tokenizer sharing the same model data but with a

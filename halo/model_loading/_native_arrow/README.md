@@ -22,17 +22,16 @@ tokenizer files. The supplied `seed_equivalent()` check verifies that regular
 BPE reconstructs every short vocabulary item's original token ID. The same
 verified byte strings and IDs initialize the new cache during every call.
 
-For guarded fallback text, the stock Hugging Face NFC normalizer and
-pretokenizer produce the same pieces as the full stock tokenizer. The same
-native BPE merge tables encode those pieces. Literal added tokens are emitted
-with their audited IDs. This avoids a separate copy of the vocabulary. The
-packed path also uses a stable native best-fit-decreasing layout, preserving
-FIFO ordering when two open bins have equal capacity.
+For guarded fallback text, the native extension applies the audited literal added-token rules,
+Oniguruma's stock split pattern, and the same Unicode 9 NFC implementation as
+Hugging Face Tokenizers 0.23.1. It passes borrowed pieces directly to the existing
+BPE tables, with the stock Python splitter available when the native extension
+is unavailable. See [the dependency licenses](FALLBACK-LICENSES.txt). BFD packing
+preserves FIFO ties and output order.
 
-The parallel loader decodes the pinned vocabulary and merge JSON concurrently.
-After assembling merge pairs, scoped threads build the reverse vocabulary and
-pair rank table while the constructor seeds the vocabulary cache. Every
-initialization thread joins before Halo starts the packing workers.
+The loader parses vocabulary and merges concurrently and borrows unescaped JSON
+strings. It validates the ranks while decoding raw vocabulary bytes. The audited
+encoder omits the reverse vocabulary, which the generic ignore-merges path uses.
 
 The competition binary exposes only the Arrow entry point. The remaining
 Gigatoken Python entry point is omitted at link time to meet the 10 MB file limit.
