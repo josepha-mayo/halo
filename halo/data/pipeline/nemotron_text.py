@@ -14,7 +14,7 @@ try:
 except ImportError:  # Unsupported platforms keep the existing encoder.
     NemotronTokenizer = None
 
-_NEMOTRON_TOKENIZER_SHA256 = "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7"
+AUDITED_NEMOTRON_TOKENIZER_SHA256 = "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7"
 _NEMOTRON_BACKEND_SHA256 = "09cb931bc995f3c3241983c8f224d7a0ba02a985f529216f32ebc1866f8d6ae1"
 
 
@@ -36,7 +36,7 @@ def _asset_identity(path: Path) -> tuple[int, int, int, int]:
 @lru_cache(maxsize=1)
 def _audited_payload(path: str, identity: tuple[int, int, int, int]) -> bytes | None:
     source = Path(path).read_bytes()
-    return source if sha256(source).hexdigest() == _NEMOTRON_TOKENIZER_SHA256 else None
+    return source if sha256(source).hexdigest() == AUDITED_NEMOTRON_TOKENIZER_SHA256 else None
 
 
 def supports_native_nemotron(tokenizer: PreTrainedTokenizer) -> bool:
@@ -72,10 +72,10 @@ def tokenize_native_nemotron_batch(
     if encoder is None:
         raise RuntimeError("The native Nemotron tokenizer is unavailable")
     offsets, ids = encoder.encode_batch(texts, cap, eos_id)
-    return _token_table(pa.ListArray.from_arrays(offsets, pa.array(ids.view(np.int32))))
+    return nemotron_token_table(pa.ListArray.from_arrays(offsets, pa.array(ids.view(np.int32))))
 
 
-def _token_table(tokens: pa.ListArray) -> pa.Table:
+def nemotron_token_table(tokens: pa.ListArray) -> pa.Table:
     ones = pa.array(np.ones(len(tokens.values), dtype=np.int8))
     mask = pa.ListArray.from_arrays(tokens.offsets, ones)
     return pa.table({"input_ids": tokens, "attention_mask": mask})
@@ -108,4 +108,4 @@ def tokenize_nemotron_batch(
         if ids:
             valid.append(ids)
 
-    return _token_table(pa.array(valid, type=pa.list_(pa.int32())))
+    return nemotron_token_table(pa.array(valid, type=pa.list_(pa.int32())))

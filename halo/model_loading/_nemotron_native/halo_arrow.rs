@@ -9,6 +9,7 @@ use numpy::{IntoPyArray, PyArray1};
 use onig::Regex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -58,7 +59,7 @@ fn load_nemotron(source: &[u8]) -> Result<NemotronTokenizer> {
         let added = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(words)?;
         let split = Regex::new(pattern)?;
         let tokenizer = bpe.join().expect("Nemotron BPE loader")?;
-        Ok(NemotronTokenizer { tokenizer, added, added_ids, split })
+        Ok(NemotronTokenizer { tokenizer, added: Arc::new(added), added_ids: added_ids.into(), split: Arc::new(split), fast_chars: (pattern == NEMOTRON_SPLIT).then(|| &**UNICODE_PARITY) })
     })
 }
 
@@ -151,19 +152,91 @@ fn load_raw_nemotron(source: &[u8]) -> Result<Tokenizer> {
     Ok(tokenizer)
 }
 
+// Match the parser's Unicode properties against the exact Oniguruma build.
+// Character classes that differ are sent through the stock regex.
+static UNICODE_PARITY: std::sync::LazyLock<Box<[bool]>> = std::sync::LazyLock::new(|| {
+    use crate::pretokenize::unicode::{O200kCharClass, o200k_class_of};
+
+    let mut class = vec![O200kCharClass::Other; 0x10000];
+    let alphabet: String = (0x80..0x10000).filter_map(char::from_u32).collect();
+    for (pattern, category) in [
+        (r"[\p{Lu}\p{Lt}]", O200kCharClass::Upper),
+        (r"\p{Ll}", O200kCharClass::Lower),
+        (r"[\p{Lm}\p{Lo}]", O200kCharClass::Caseless),
+        (r"\p{M}", O200kCharClass::Mark),
+        (r"\p{N}", O200kCharClass::Number),
+        (r"\s", O200kCharClass::Whitespace),
+    ] {
+        let pattern = Regex::new(pattern).expect("stock tokenizer property");
+        for (left, right) in pattern.find_iter(&alphabet) {
+            let scalar = alphabet[left..right].chars().next().expect("Unicode property match");
+            class[scalar as usize] = category;
+        }
+    }
+    class.iter().enumerate().map(|(cp, &kind)| {
+        (cp < 0x80 || char::from_u32(cp as u32).is_some()) && (cp < 0x80 || o200k_class_of(cp as u32) == kind)
+    }).collect()
+});
+
+const NEMOTRON_SPLIT: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+);
+
+#[inline]
+fn fast_unicode(text: &str, allowed: &[bool]) -> bool {
+    // Skip ASCII at SIMD width and classify only non-ASCII lead bytes.
+    let data = text.as_bytes();
+    let (chunks, tail) = data.as_chunks::<16>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        let mut mask = unsafe {
+            use std::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8};
+            // SSE2 is baseline on x86-64 and chunk has exactly 16 live bytes.
+            _mm_movemask_epi8(_mm_loadu_si128(chunk.as_ptr().cast())) as u32
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let mut mask = chunk.iter().enumerate().fold(0u32, |acc, (i, &b)| acc | (u32::from(b >= 0x80) << i));
+        while mask != 0 {
+            let byte = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let lead = chunk[byte];
+            if lead < 0xC0 {
+                continue;
+            }
+            // A UTF-8 lead byte is always on a character boundary.
+            let cp = text[index * 16 + byte..].chars().next().expect("UTF-8 leading byte") as usize;
+            if !allowed.get(cp).copied().unwrap_or(false) {
+                return false;
+            }
+        }
+    }
+    for (byte, &lead) in tail.iter().enumerate() {
+        if lead >= 0xC0 {
+            let cp = text[chunks.len() * 16 + byte..].chars().next().expect("UTF-8 leading byte") as usize;
+            if !allowed.get(cp).copied().unwrap_or(false) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[pyclass]
 struct NemotronTokenizer {
     tokenizer: Tokenizer,
-    added: AhoCorasick,
-    added_ids: Vec<u32>,
-    split: Regex,
+    added: Arc<AhoCorasick>,
+    added_ids: Arc<[u32]>,
+    split: Arc<Regex>,
+    fast_chars: Option<&'static [bool]>,
 }
 
 impl NemotronTokenizer {
     fn encode_piece(&mut self, text: &str, ids: &mut Vec<u32>) {
         use crate::pretokenize::fast::FastNemotronPretokenizer;
 
-        if text.is_ascii() {
+        if self.fast_chars.map_or_else(|| text.is_ascii(), |allowed| fast_unicode(text, allowed)) {
             self.tokenizer.memoized_encode_flat(FastNemotronPretokenizer::new(text.as_bytes()), ids);
             return;
         }
@@ -197,8 +270,59 @@ impl NemotronTokenizer {
 #[pymethods]
 impl NemotronTokenizer {
     #[new]
-    fn new(source: &[u8]) -> PyResult<Self> {
-        load_nemotron(source).map_err(|error| PyValueError::new_err(error.to_string()))
+    fn new(py: Python<'_>, source: PyBackedBytes) -> PyResult<Self> {
+        py.detach(|| load_nemotron(source.as_ref()))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    /// Workers share the immutable model and own their mutable encoding caches.
+    fn fork_worker(&self, py: Python<'_>, bytes_per_worker: usize) -> Self {
+        py.detach(|| Self {
+            tokenizer: self.tokenizer.fork_sized(bytes_per_worker),
+            added: Arc::clone(&self.added),
+            added_ids: Arc::clone(&self.added_ids),
+            split: Arc::clone(&self.split),
+            fast_chars: self.fast_chars,
+        })
+    }
+
+    /// Read immutable Arrow text bytes without constructing Python strings.
+    #[pyo3(signature = (text, bounds, cap=None, eos=None))]
+    fn encode_arrow<'py>(
+        &mut self,
+        py: Python<'py>,
+        text: PyBackedBytes,
+        bounds: Vec<i32>,
+        cap: Option<usize>,
+        eos: Option<u32>,
+    ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<u32>>)> {
+        let (offsets, ids) = py.detach(|| {
+            let bytes = text.as_ref();
+            let source = std::str::from_utf8(bytes)
+                .map_err(|_| PyValueError::new_err("Invalid UTF-8 in Arrow text"))?;
+            let mut ids = Vec::with_capacity(bytes.len() / 4);
+            let mut offsets = Vec::with_capacity(bounds.len());
+            offsets.push(0);
+            for pair in bounds.windows(2) {
+                let row = source.get(pair[0] as usize..pair[1] as usize)
+                    .ok_or_else(|| PyValueError::new_err("Invalid Arrow text bounds"))?;
+                if row.is_empty() {
+                    continue;
+                }
+                let start = ids.len();
+                self.encode_text(row, &mut ids);
+                if let Some(limit) = cap {
+                    ids.truncate(start.saturating_add(limit));
+                }
+                ids.extend(eos);
+                if start != ids.len() {
+                    offsets.push(i32::try_from(ids.len())
+                        .map_err(|_| PyValueError::new_err("Arrow offset overflow"))?);
+                }
+            }
+            Ok::<_, PyErr>((offsets, ids))
+        })?;
+        Ok((offsets.into_pyarray(py), ids.into_pyarray(py)))
     }
 
     #[pyo3(signature = (texts, cap=None, eos=None))]

@@ -1,7 +1,12 @@
 import json
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from tokenizers import Regex, Tokenizer, models, pre_tokenizers
+
+from halo.data.preprocessed import nemotron_stream
+from halo.data.preprocessed.parquet_text_source import load_flat_text_parquet
 
 _PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
@@ -10,7 +15,8 @@ _PATTERN = (
 )
 
 
-def test_native_nemotron_applies_explicit_merge_ranks(tmp_path):
+@pytest.fixture
+def tokenizer_pair(tmp_path):
     native = pytest.importorskip("halo.model_loading._nemotron_native._halo_gigatoken")
     vocab = {char: i for i, char in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
     vocab["ab"], vocab["bc"] = 256, 257
@@ -27,10 +33,47 @@ def test_native_nemotron_applies_explicit_merge_ranks(tmp_path):
     assert json.loads(model_asset.read_bytes())["model"]["ignore_merges"]
     encoder = native.NemotronTokenizer(model_asset.read_bytes())
 
+    return stock, encoder
+
+
+def test_native_nemotron_applies_explicit_merge_ranks(tokenizer_pair):
+    stock, encoder = tokenizer_pair
     texts = ["abc", "[e]x abc<EOF>", "abc café\r\n２", "[e] abc ABCd", "a" * 66048]
-    assert stock.encode(texts[0], add_special_tokens=False).ids == [vocab["a"], vocab["bc"]]
+    assert stock.encode(texts[0], add_special_tokens=False).ids == [stock.token_to_id("a"), stock.token_to_id("bc")]
     eos = stock.token_to_id("<EOF>")
+    fragments = [text.encode() for text in texts]
+    bounds = [0]
+    for fragment in fragments:
+        bounds.append(bounds[-1] + len(fragment))
+    worker = encoder.fork_worker(sum(map(len, fragments)))
     for cap in (None, 0, 4):
         offsets, values = encoder.encode_batch(texts, cap, eos)
         expected = [entry.ids[:cap] + [eos] for entry in stock.encode_batch(texts, add_special_tokens=False)]
         assert [values[start:end].tolist() for start, end in zip(offsets[:-1], offsets[1:], strict=True)] == expected
+        flat_offsets, flat_values = worker.encode_arrow(b"".join(fragments), bounds, cap, eos)
+        assert flat_offsets.tolist() == offsets.tolist()
+        assert flat_values.tolist() == values.tolist()
+
+
+def test_nemotron_stream_keeps_document_order_and_masks(tmp_path, monkeypatch, tokenizer_pair):
+    stock, encoder = tokenizer_pair
+    choices = [None, "", "    ", "abc café", "[e]x 123", "Καλημέρα æÄß", "\u00a0", "😀 и"]
+    docs = [choices[i % len(choices)] if i % 3 else f"abc {i} " * 32 for i in range(9600)]
+    input_file = tmp_path / "documents.parquet"
+    pq.write_table(
+        pa.table({"text": docs}), input_file, use_dictionary=False, data_page_size=65536, write_batch_size=128
+    )
+    dataset = load_flat_text_parquet(str(input_file))
+    assert dataset is not None
+
+    monkeypatch.setattr(nemotron_stream, "native_nemotron_encoder", lambda _: encoder)
+    eos = stock.token_to_id("<EOF>")
+    cap = 9
+    result = nemotron_stream.tokenize_nemotron_parquet(dataset, "audit.json", "text", cap, eos, workers=2)
+    assert result is not None
+    expected = [
+        enc.ids[:cap] + [eos] for enc in stock.encode_batch([text for text in docs if text], add_special_tokens=False)
+    ]
+    assert result["input_ids"][:] == expected
+    assert result["attention_mask"][:] == [[1] * len(row) for row in expected]
+    assert dataset.data.source is not None

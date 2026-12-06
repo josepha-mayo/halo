@@ -34,6 +34,9 @@ from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_r
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.nemotron_deferred import DeferredNemotronTokenizer
+from halo.data.preprocessed.nemotron_stream import tokenize_nemotron_parquet
+from halo.data.preprocessed.parquet_text_source import ParquetTextTable
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -232,6 +235,19 @@ def _bake_labels(
     )
 
 
+def _materialize_unmodified_parquet(dataset: Dataset) -> Dataset:
+    source = dataset.data
+    if (
+        isinstance(source, ParquetTextTable)
+        and source.source is not None
+        and dataset._indices is None
+        and dataset.format["type"] is None
+        and dataset.format["columns"] == dataset.column_names
+    ):
+        return source.materialize_dataset()
+    return dataset
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -254,45 +270,58 @@ def tokenize_dataset(
         "assistant_message_template that does not match the rendered assistant turn"
     )
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
-    if (
+    is_nemotron = (
         config.mode == "text"
         and config.tokenizer_backend == "hf"
         and not config.trust_remote_code
         and is_nemotron_lightning_tokenizer(tokenizer)
-    ):
+    )
+    if not is_nemotron:
+        dataset = _materialize_unmodified_parquet(dataset)
+    if is_nemotron:
         tokenizer_path = str(Path(tokenizer.name_or_path) / "tokenizer.json")
         eos = tokenizer.eos_token_id if config.append_eos else None
         cap = config.max_length - int(eos is not None)
-        if (
-            (config.pack_sequences or cap >= 0)
-            and supports_native_nemotron(tokenizer)
-            and native_nemotron_encoder(tokenizer_path) is not None
-        ):
-            processor = functools.partial(
-                tokenize_native_nemotron_batch,
-                tokenizer_path=tokenizer_path,
-                text_field=config.text_field,
-                eos_id=eos,
-                cap=None if config.pack_sequences else cap,
+        tokenized = None
+        deferred = type(tokenizer) is DeferredNemotronTokenizer and tokenizer.is_deferred
+        can_encode_native = (config.pack_sequences or cap >= 0) and (deferred or supports_native_nemotron(tokenizer))
+        if can_encode_native:
+            tokenized = tokenize_nemotron_parquet(
+                dataset,
+                tokenizer_path,
+                config.text_field,
+                None if config.pack_sequences else cap,
+                eos,
+                resolve_map_num_proc(config.num_proc),
             )
-        else:
-            processor = functools.partial(
-                tokenize_nemotron_batch,
-                tokenizer=tokenizer,
-                text_field=config.text_field,
-                append_eos=config.append_eos,
-                truncate=not config.pack_sequences,
-                max_length=config.max_length,
+        if tokenized is None:
+            if can_encode_native and native_nemotron_encoder(tokenizer_path) is not None:
+                processor = functools.partial(
+                    tokenize_native_nemotron_batch,
+                    tokenizer_path=tokenizer_path,
+                    text_field=config.text_field,
+                    eos_id=eos,
+                    cap=None if config.pack_sequences else cap,
+                )
+            else:
+                processor = functools.partial(
+                    tokenize_nemotron_batch,
+                    tokenizer=tokenizer,
+                    text_field=config.text_field,
+                    append_eos=config.append_eos,
+                    truncate=not config.pack_sequences,
+                    max_length=config.max_length,
+                )
+            dataset = _materialize_unmodified_parquet(dataset)
+            tokenized = coordinated_map(
+                dataset,
+                processor,
+                desc=f"tokenizing {split_name}",
+                num_proc=resolve_map_num_proc(config.num_proc),
+                remove_columns=list(dataset.column_names),
+                batched=True,
+                batch_size=512,
             )
-        tokenized = coordinated_map(
-            dataset,
-            processor,
-            desc=f"tokenizing {split_name}",
-            num_proc=resolve_map_num_proc(config.num_proc),
-            remove_columns=list(dataset.column_names),
-            batched=True,
-            batch_size=512,
-        )
         _report_row_filter(
             len(dataset), len(tokenized), config, split_name, stage="tokenization", cause=cause, context=context
         )
