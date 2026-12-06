@@ -215,12 +215,14 @@ def tokenize_nemotron_parquet(
                 offsets, ids = native.encode_arrow(data, relative.tolist(), cap, eos_id)
             return nemotron_token_table(pa.ListArray.from_arrays(offsets, pa.array(ids.view(np.int32))))
 
-        with ThreadPoolExecutor(max_workers=1) as startup:
+        with ThreadPoolExecutor(max_workers=2) as startup:
             prepared = startup.submit(native_nemotron_encoder, tokenizer_path, bytes_per_worker)
+            fingerprint = startup.submit(getattr, dataset, "_fingerprint")
             tables = _decode_and_encode_frames(frames, worker_count, decode_frame, encode, prepared)
+            source_fingerprint = fingerprint.result()
     key = Hasher.hash(
         (
-            dataset._fingerprint,
+            source_fingerprint,
             AUDITED_NEMOTRON_TOKENIZER_SHA256,
             "native-parquet-v2",
             text_field,

@@ -1,4 +1,5 @@
 import json
+import pickle
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -6,6 +7,8 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import xxhash
+from datasets import load_from_disk
 from tokenizers import Regex, Tokenizer, models, pre_tokenizers
 
 from halo.data.preprocessed import nemotron_stream
@@ -16,6 +19,26 @@ _PATTERN = (
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
     r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+
+
+def test_parquet_fingerprint_is_preserved_on_copy_and_save(tmp_path):
+    input_file = tmp_path / "documents.parquet"
+    pq.write_table(pa.table({"text": ["abc", "café"]}), input_file)
+    expected = xxhash.xxh3_64_hexdigest(input_file.read_bytes())
+
+    dataset = load_flat_text_parquet(str(input_file))
+    assert dataset is not None
+    assert "_fingerprint" not in vars(dataset)
+    copy = pickle.loads(pickle.dumps(dataset))
+    assert copy._fingerprint == expected
+    assert list(copy["text"]) == ["abc", "café"]
+
+    dataset = load_flat_text_parquet(str(input_file))
+    assert dataset is not None
+    output = tmp_path / "saved"
+    dataset.save_to_disk(str(output))
+    assert json.loads((output / "state.json").read_text())["_fingerprint"] == expected
+    assert list(load_from_disk(str(output))["text"]) == ["abc", "café"]
 
 
 @pytest.fixture
