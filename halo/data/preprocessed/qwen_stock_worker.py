@@ -17,7 +17,7 @@ from transformers import Qwen2Tokenizer
 
 from halo.data.preprocessed.qwen_pretokenizer import QwenPretokenizerFallback
 from halo.hardware import available_cpu_count
-from halo.model_loading._native_arrow import ArrowTokenizer
+from halo.model_loading._native_arrow.backend import ArrowTokenizer
 from halo.model_loading.qwen_unicode_guard import QWEN3_ADDED_TOKEN_PREFIX
 from halo.model_loading.tokenizer_backend import (
     QwenRawTextEncoder,

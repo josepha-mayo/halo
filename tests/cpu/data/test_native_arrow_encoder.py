@@ -6,7 +6,7 @@ import pyarrow.compute as pc
 import pytest
 
 from halo.data.preprocessed.stream_encoded_lists import _bfd_layout
-from halo.model_loading._native_arrow import ArrowTokenizer
+from halo.model_loading._native_arrow.backend import ArrowTokenizer
 from halo.model_loading._native_arrow.routing import route_stock
 from halo.model_loading.qwen_unicode_guard import QWEN3_UNICODE9_FALLBACK
 
@@ -40,3 +40,7 @@ def test_native_layout_preserves_stable_order_and_equal_capacity_ties(capacity):
     actual = ArrowTokenizer.layout(lengths, capacity)
     for want, got in zip(expected, actual, strict=True):
         np.testing.assert_array_equal(got, want)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
