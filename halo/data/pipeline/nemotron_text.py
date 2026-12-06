@@ -1,6 +1,7 @@
 """Batch the audited Nemotron fast tokenizer and construct typed Arrow columns."""
 
-from hashlib import file_digest
+from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -8,7 +9,13 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
+try:
+    from halo.model_loading._nemotron_native._halo_gigatoken import NemotronTokenizer
+except ImportError:  # Unsupported platforms keep the existing encoder.
+    NemotronTokenizer = None
+
 _NEMOTRON_TOKENIZER_SHA256 = "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7"
+_NEMOTRON_BACKEND_SHA256 = "09cb931bc995f3c3241983c8f224d7a0ba02a985f529216f32ebc1866f8d6ae1"
 
 
 def is_nemotron_lightning_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
@@ -18,8 +25,60 @@ def is_nemotron_lightning_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
     path = Path(tokenizer.name_or_path) / "tokenizer.json"
     if not path.is_file():
         return False
-    with path.open("rb") as source:
-        return file_digest(source, "sha256").hexdigest() == _NEMOTRON_TOKENIZER_SHA256
+    return _audited_payload(str(path), _asset_identity(path)) is not None
+
+
+def _asset_identity(path: Path) -> tuple[int, int, int, int]:
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _audited_payload(path: str, identity: tuple[int, int, int, int]) -> bytes | None:
+    source = Path(path).read_bytes()
+    return source if sha256(source).hexdigest() == _NEMOTRON_TOKENIZER_SHA256 else None
+
+
+def supports_native_nemotron(tokenizer: PreTrainedTokenizer) -> bool:
+    """Allow the byte-for-byte audited fast backend, including its live rules."""
+    if NemotronTokenizer is None:
+        return False
+    backend = tokenizer.backend_tokenizer.to_str().encode()
+    return sha256(backend).hexdigest() == _NEMOTRON_BACKEND_SHA256
+
+
+def native_nemotron_encoder(path: str):
+    if NemotronTokenizer is None:
+        return None
+    return _native_encoder(path, _asset_identity(Path(path)))
+
+
+@lru_cache(maxsize=1)
+def _native_encoder(path: str, identity: tuple[int, int, int, int]):
+    source = _audited_payload(path, identity)
+    return NemotronTokenizer(source) if source is not None else None
+
+
+def tokenize_native_nemotron_batch(
+    rows: dict[str, list[Any]],
+    *,
+    tokenizer_path: str,
+    text_field: str,
+    eos_id: int | None,
+    cap: int | None,
+) -> pa.Table:
+    texts = [text for text in rows.get(text_field, ()) if isinstance(text, str) and text]
+    encoder = native_nemotron_encoder(tokenizer_path)
+    if encoder is None:
+        raise RuntimeError("The native Nemotron tokenizer is unavailable")
+    offsets, ids = encoder.encode_batch(texts, cap, eos_id)
+    return _token_table(pa.ListArray.from_arrays(offsets, pa.array(ids.view(np.int32))))
+
+
+def _token_table(tokens: pa.ListArray) -> pa.Table:
+    ones = pa.array(np.ones(len(tokens.values), dtype=np.int8))
+    mask = pa.ListArray.from_arrays(tokens.offsets, ones)
+    return pa.table({"input_ids": tokens, "attention_mask": mask})
 
 
 def tokenize_nemotron_batch(
@@ -49,7 +108,4 @@ def tokenize_nemotron_batch(
         if ids:
             valid.append(ids)
 
-    tokens = pa.array(valid, type=pa.list_(pa.int32()))
-    ones = pa.array(np.ones(len(tokens.values), dtype=np.int8))
-    mask = pa.ListArray.from_arrays(tokens.offsets, ones)
-    return pa.table({"input_ids": tokens, "attention_mask": mask})
+    return _token_table(pa.array(valid, type=pa.list_(pa.int32())))

@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Batched raw-text tokenization for Nemotron 3.5 Lightning"
+title: "Native raw-text tokenization for Nemotron 3.5 Lightning"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Batch the same Hugging Face tokenizer and write typed Arrow lists in one pass."
+description: "Encode raw text with the stock Nemotron merge ranks and emit typed Arrow lists."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "RTX 6000 PRO"
-  minutes: 0.507
+  minutes: 0
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -72,20 +72,11 @@ result:
   unit: text-tokens/s
   repeats: 3
   seed: null
-  baseline: 4789155.1
-  value: 6719156.0
-  conditions: 'reference row nemotron-3.5-lightning-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
-    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 1.4030 (+40.30%): the geometric mean of the speedups
-    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
-    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 37.0/30.4, 30.8. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 6.3/6.6. The head''s warm-up launch in the clock over its measured median: whole sample 1.01. CPU seconds
-    in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.71 by process tree, 0.73/0.71 by cgroup.'
-  points:
-  - label: whole sample
-    baseline: 4789155.1
-    value: 6719156.0
+  baseline: null
+  value: null
+  conditions: null
+  points: []
+
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -144,7 +135,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: true
+final_review: false
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -156,14 +147,14 @@ final_review: true
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: "https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/nemotron.md"
+writeup: ""
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/evidence/verified-nemotron-tokenization/result.json", "competition/evidence/verified-nemotron-tokenization"]
+artifacts: []
 agents: [{"name": "Codex", "model": "GPT-6"}]
-notes: "Measured implementation fda56f6a4c06b8dcadbbe9ee77d4f67e69709663. Stock and optimized digests match. See competition/RERUN.md."
+notes: "Native encoder reference verification pending."
 limitations: "Measured full-document raw-text tokenization using the pinned Nemotron tokenizer."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

@@ -3,6 +3,7 @@
 import functools
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -22,7 +23,13 @@ from halo.data.completion_spans import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.nemotron_text import is_nemotron_lightning_tokenizer, tokenize_nemotron_batch
+from halo.data.pipeline.nemotron_text import (
+    is_nemotron_lightning_tokenizer,
+    native_nemotron_encoder,
+    supports_native_nemotron,
+    tokenize_native_nemotron_batch,
+    tokenize_nemotron_batch,
+)
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -253,16 +260,33 @@ def tokenize_dataset(
         and not config.trust_remote_code
         and is_nemotron_lightning_tokenizer(tokenizer)
     ):
-        tokenized = coordinated_map(
-            dataset,
-            functools.partial(
+        tokenizer_path = str(Path(tokenizer.name_or_path) / "tokenizer.json")
+        eos = tokenizer.eos_token_id if config.append_eos else None
+        cap = config.max_length - int(eos is not None)
+        if (
+            (config.pack_sequences or cap >= 0)
+            and supports_native_nemotron(tokenizer)
+            and native_nemotron_encoder(tokenizer_path) is not None
+        ):
+            processor = functools.partial(
+                tokenize_native_nemotron_batch,
+                tokenizer_path=tokenizer_path,
+                text_field=config.text_field,
+                eos_id=eos,
+                cap=None if config.pack_sequences else cap,
+            )
+        else:
+            processor = functools.partial(
                 tokenize_nemotron_batch,
                 tokenizer=tokenizer,
                 text_field=config.text_field,
                 append_eos=config.append_eos,
                 truncate=not config.pack_sequences,
                 max_length=config.max_length,
-            ),
+            )
+        tokenized = coordinated_map(
+            dataset,
+            processor,
             desc=f"tokenizing {split_name}",
             num_proc=resolve_map_num_proc(config.num_proc),
             remove_columns=list(dataset.column_names),
