@@ -22,9 +22,11 @@ Both warm-ups and all six timed repeats produced identical document boundaries a
 
 ## Rerun on stock Halo
 
-From a clean checkout of `opt-nemotron-stream`, run these commands inside `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` on an RTX PRO 6000 node with 16 available CPUs. The driver stages public assets, discards one warm-up per revision and scores three interleaved repeats.
+Run these commands inside `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` on an RTX PRO 6000 node with 16 available CPUs. The driver stages public assets, discards one warm-up per revision and scores three interleaved repeats.
 
 ```bash
+git clone --single-branch --branch opt-nemotron-batched-text https://github.com/josepha-mayo/halo.git halo-nemotron
+cd halo-nemotron
 git checkout --detach 45fd7f5110335d4708d0b2afbc8a9676f9f2efab
 export PYTHONPATH="$PWD" HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 scratch=$(mktemp -d)
