@@ -211,8 +211,8 @@ def _decode_frame(pages, *, source, column, nullable, dictionary):
         return result.chunk(0) if result.num_chunks == 1 else result.combine_chunks()
 
 
-def _decode_windows(view, column, nullable, dictionary, frames, workers) -> Iterator[pa.Array]:
-    decode = partial(_decode_frame, source=view, column=column, nullable=nullable, dictionary=dictionary)
+def decode_ordered_frames(frames, workers, decode):
+    """Keep a bounded decoder window and publish its results in page order."""
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {i: pool.submit(decode, frame) for i, frame in enumerate(frames[:workers])}
         for i in range(len(frames)):
@@ -222,8 +222,8 @@ def _decode_windows(view, column, nullable, dictionary, frames, workers) -> Iter
             yield result
 
 
-def parallel_text_batches(parquet: pq.ParquetFile, name: str, workers: int) -> Iterator[pa.Array] | None:
-    """Return ordered independent ranges for a flat Snappy column when its pages permit it."""
+def independent_text_pages(parquet: pq.ParquetFile, name: str, workers: int):
+    """Identify ordered independent ranges for a flat Snappy text column."""
     if not isinstance(parquet, MappedTextParquet) or parquet.num_row_groups != 1 or workers < 2:
         return None
     if parquet.schema_arrow.field(name).type != pa.string() or parquet.schema.names.count(name) != 1:
@@ -252,4 +252,14 @@ def parallel_text_batches(parquet: pq.ParquetFile, name: str, workers: int) -> I
         return None
     if len(frames) < 2:
         return None
-    return _decode_windows(view, column, spec.max_definition_level == 1, dictionary, frames, workers)
+    return view, column, spec.max_definition_level == 1, dictionary, frames
+
+
+def parallel_text_batches(parquet: pq.ParquetFile, name: str, workers: int) -> Iterator[pa.Array] | None:
+    """Return ordered independent ranges for a flat Snappy column when its pages permit it."""
+    plan = independent_text_pages(parquet, name, workers)
+    if plan is None:
+        return None
+    view, column, nullable, dictionary, frames = plan
+    decode = partial(_decode_frame, source=view, column=column, nullable=nullable, dictionary=dictionary)
+    return decode_ordered_frames(frames, workers, decode)

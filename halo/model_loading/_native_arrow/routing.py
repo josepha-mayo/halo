@@ -52,6 +52,53 @@ except (AttributeError, IndexError, OSError, ValueError):
     _ROUTE = None
 
 
+try:
+    _COPY_ROUTE = _LIBRARY.halo_copy_qwen_spans
+    _COPY_ROUTE.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+    )
+    _COPY_ROUTE.restype = ctypes.c_int
+except (NameError, AttributeError):
+    _COPY_ROUTE = None
+
+
+def span_copy_available() -> bool:
+    return _ROUTE is not None and _COPY_ROUTE is not None
+
+
+def copy_and_route_qwen_spans(
+    source: np.ndarray,
+    bounds: np.ndarray,
+    target: np.ndarray,
+    offsets: np.ndarray,
+    used: ctypes.c_size_t,
+    route: np.ndarray,
+) -> int:
+    """Copy a span batch and classify each document from the same source bytes."""
+    assert _COPY_ROUTE is not None
+    return _COPY_ROUTE(
+        source.ctypes.data,
+        len(source),
+        bounds.ctypes.data,
+        len(bounds),
+        target.ctypes.data,
+        len(target),
+        offsets.ctypes.data,
+        ctypes.byref(used),
+        _BLOCKED,
+        route.ctypes.data,
+    )
+
+
 def _route_arrow(values: pa.Array) -> np.ndarray | None:
     if not len(values) or values.null_count or _ROUTE is None:
         return None

@@ -30,6 +30,12 @@ from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, pack_document_ba
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.parquet_page_batches import MappedTextParquet, parallel_text_batches
+from halo.data.preprocessed.parquet_text_spans import (
+    TextGroup,
+    parquet_span_groups,
+    share_span_text,
+    span_group_to_arrow,
+)
 from halo.data.preprocessed.stream_encoded_lists import encode_bfd_documents, pack_arrow_bfd
 from halo.data.preprocessed.stream_parquet_buffers import (
     MAX_TEXT_SLOTS,
@@ -199,14 +205,20 @@ def _stage_parquet_inputs(
     """Decode Arrow outside the tokenizer's interpreter and stage source-order packing groups."""
     free = list(range(slot_count))
 
-    def stage(group: pa.ChunkedArray, index: int, slot: int) -> Path | SharedText:
+    def stage(group: pa.ChunkedArray | TextGroup, index: int, slot: int) -> Path | SharedText:
         # The thread owns this slot until its result is handed to the consumer.
         # Arrow scans and NumPy copies release the GIL. The reader can decode
         # the next window during both operations.
-        _, stock_rows = _route_group(group)
-        shared = share_text(group, storage, slot, stock_rows)
-        if shared is not None:
-            return shared
+        if isinstance(group, tuple):
+            shared = share_span_text(group, storage, slot)
+            if shared is not None:
+                return shared
+            group = span_group_to_arrow(group)
+        else:
+            _, stock_rows = _route_group(group)
+            shared = share_text(group, storage, slot, stock_rows)
+            if shared is not None:
+                return shared
         path = Path(scratch) / f"text-{index:06d}.arrow"
         _stage_group(group, path)
         return path
@@ -221,14 +233,14 @@ def _stage_parquet_inputs(
         return _put_group(records, stopped, ("group", payload))
 
     try:
-        prefix = pa.chunked_array([], type=parquet.schema_arrow.field(text_column).type)
-        groups = _ordered_groups(
-            prefix, _accepted_batches(parquet, text_column, page_workers=min(4, available_cpu_count()))
-        )
+        page_workers = min(4, available_cpu_count())
+        groups = parquet_span_groups(parquet, text_column, page_workers, PACK_BATCH_ROWS)
+        if groups is None:
+            prefix = pa.chunked_array([], type=parquet.schema_arrow.field(text_column).type)
+            groups = _ordered_groups(prefix, _accepted_batches(parquet, text_column, page_workers=page_workers))
         workers = max(1, min(8, available_cpu_count() // 2))
         with closing(groups), ThreadPoolExecutor(max_workers=workers) as pool:
             for index, group in enumerate(groups):
-                assert isinstance(group, pa.ChunkedArray)
                 if stopped.is_set():
                     return
                 while released.poll():

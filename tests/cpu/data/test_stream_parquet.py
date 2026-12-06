@@ -14,6 +14,7 @@ from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, coordinated_pack
 from halo.data.preprocessed import stream_encoded_lists, stream_parquet
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.parquet_page_batches import MappedTextParquet, parallel_text_batches
+from halo.data.preprocessed.parquet_text_spans import parquet_span_groups, share_span_text
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits
 from halo.data.preprocessed.stream_parquet_buffers import TEXT_SLOT_BYTES, share_text
 
@@ -185,10 +186,6 @@ def test_shared_parquet_slot_rebases_sliced_chunks(data_type):
         assert descriptor.read(slot).equals(group.combine_chunks())
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize("dtype", [pa.string(), pa.large_string()])
 def test_sparse_native_spans_preserve_original_offsets(dtype):
     class Encoder:
@@ -217,6 +214,31 @@ def test_bounded_continuation_does_not_consume_an_unneeded_suffix():
     assert len(calls) == 2
     consumed = b"".join(calls)
     assert text.encode().startswith(consumed) and len(consumed) < len(text) // 2
+
+@pytest.mark.parametrize("has_nulls", [False, True])
+def test_plain_parquet_spans_preserve_filtered_groups_and_routing(tmp_path, has_nulls):
+    path = tmp_path / "plain-pages.parquet"
+    docs = [f"text {i} 💡" if i % 35 == 0 else f"text {i} café" for i in range(12_000)]
+    docs[99::109] = [""] * len(docs[99::109])
+    if has_nulls:
+        docs[103::113] = [None] * len(docs[103::113])
+    pq.write_table(
+        pa.table({"words": docs}), path, data_page_size=4096, data_page_version="1.0", use_dictionary=False
+    )
+    expected = [doc for doc in docs if doc]
+    read = []
+    with MappedTextParquet(str(path)) as parquet, mmap(-1, TEXT_SLOT_BYTES) as slot:
+        groups = parquet_span_groups(parquet, "words", workers=3, batch_rows=703)
+        if groups is None:
+            pytest.skip("Optional native Parquet codec is unavailable.")
+        for group in groups:
+            descriptor = share_span_text(group, slot, 0)
+            assert descriptor is not None
+            rows = descriptor.read(slot).to_pylist()
+            assert rows == expected[len(read) : len(read) + 703]
+            assert descriptor.stock_rows == tuple(i for i, doc in enumerate(rows) if "💡" in doc)
+            read.extend(rows)
+    assert read == expected
 
 
 if __name__ == "__main__":
