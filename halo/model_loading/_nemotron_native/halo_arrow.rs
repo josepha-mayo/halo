@@ -1,5 +1,6 @@
 //! Halo's native Arrow output for the audited Nemotron-3.5 tokenizer.
 
+use crate::bpe::halo_dense_cache::{DenseCache, MAX_KEY_BYTES};
 use crate::bpe::{ByteRemapping, Tokenizer};
 use crate::halo_parquet_plain::{DecodedPage, decode_page};
 use crate::pretokenize::{Pretoken, PretokenizerType, SpanIter};
@@ -61,9 +62,10 @@ fn load_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<Nemotro
         let split = Regex::new(pattern)?;
         // Build the independent character-class checks while the BPE loader runs.
         let fast_chars = (pattern == NEMOTRON_SPLIT).then(|| &**UNICODE_PARITY);
-        let tokenizer = bpe.join().expect("Nemotron BPE loader")?;
+        let (tokenizer, dense) = bpe.join().expect("Nemotron BPE loader")?;
         Ok(NemotronTokenizer {
             tokenizer,
+            dense,
             added: Arc::new(added),
             added_ids: added_ids.into(),
             split: Arc::new(split),
@@ -204,9 +206,12 @@ fn build_ranked_merges(model: &ByteLevelModel<'_>) -> Result<crate::bpe::tiktoke
     Ok(ranked)
 }
 
-fn load_raw_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<Tokenizer> {
+fn load_raw_nemotron(
+    source: &[u8],
+    expected_bytes: Option<usize>,
+) -> Result<(Tokenizer, Option<DenseCache>)> {
     let model = parse_model(source, true)?;
-    let (ranked, vocab) = std::thread::scope(|scope| {
+    let (ranked, (vocab, dense)) = std::thread::scope(|scope| {
         let vocab = scope.spawn(|| {
             let inverse = byte_alphabet();
             let mut vocab = vec![Arc::<[u8]>::from([]); model.vocab.len()];
@@ -218,14 +223,23 @@ fn load_raw_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<Tok
                 }).collect::<Result<Vec<_>>>()?;
                 *dest = bytes.into();
             }
-            Ok::<_, eyre::Report>(vocab)
+            let dense = Tokenizer::dense_seed(&vocab, expected_bytes);
+            Ok::<_, eyre::Report>((vocab, dense))
         });
         let ranked = build_ranked_merges(&model)?;
         Ok::<_, eyre::Report>((ranked, vocab.join().expect("Nemotron vocabulary loader")?))
     })?;
-    let mut tokenizer = Tokenizer::from_halo_ranked_tables(ranked, vocab, expected_bytes)?;
+    // Most short misses now populate the dense cache. The ordinary
+    // table handles longer spans and grows normally if it needs space.
+    let fallback_bytes = if dense.is_some() {
+        expected_bytes.map(|bytes| bytes / 8)
+    } else {
+        expected_bytes
+    };
+    let first_wide_key = if dense.is_some() { MAX_KEY_BYTES + 1 } else { 1 };
+    let mut tokenizer = Tokenizer::from_halo_ranked_tables(ranked, vocab, fallback_bytes, first_wide_key)?;
     tokenizer.set_pretokenizer_type(PretokenizerType::Nemotron);
-    Ok(tokenizer)
+    Ok((tokenizer, dense))
 }
 
 // Match the parser's Unicode properties against the exact Oniguruma build.
@@ -302,6 +316,7 @@ fn fast_unicode(text: &str, allowed: &[bool]) -> bool {
 #[pyclass]
 struct NemotronTokenizer {
     tokenizer: Tokenizer,
+    dense: Option<DenseCache>,
     added: Arc<AhoCorasick>,
     added_ids: Arc<[u32]>,
     split: Arc<Regex>,
@@ -314,7 +329,12 @@ impl NemotronTokenizer {
         use crate::pretokenize::fast::FastNemotronPretokenizer;
 
         if self.fast_chars.map_or_else(|| text.is_ascii(), |allowed| fast_unicode(text, allowed)) {
-            self.tokenizer.memoized_encode_first(FastNemotronPretokenizer::new(text.as_bytes()), ids);
+            let spans = FastNemotronPretokenizer::new(text.as_bytes());
+            if let Some(dense) = &mut self.dense {
+                self.tokenizer.memoized_encode_dense(dense, spans, ids);
+            } else {
+                self.tokenizer.memoized_encode_first(spans, ids);
+            }
             return;
         }
         let spans = self.split.find_iter(text).chain(std::iter::once((text.len(), text.len())));
@@ -323,7 +343,11 @@ impl NemotronTokenizer {
             *cursor = right;
             Some(pair)
         }).flatten().filter(|piece| !piece.is_empty()).map(Pretoken);
-        self.tokenizer.memoized_encode_first(SpanIter(pieces), ids);
+        if let Some(dense) = &mut self.dense {
+            self.tokenizer.memoized_encode_dense(dense, SpanIter(pieces), ids);
+        } else {
+            self.tokenizer.memoized_encode_first(SpanIter(pieces), ids);
+        }
     }
 
     fn encode_text(&mut self, text: &str, ids: &mut Vec<u32>) {
@@ -358,6 +382,7 @@ impl NemotronTokenizer {
     fn fork_worker(&self, py: Python<'_>, bytes_per_worker: usize) -> Self {
         py.detach(|| Self {
             tokenizer: self.tokenizer.fork_sized(bytes_per_worker),
+            dense: Tokenizer::dense_seed(&self.tokenizer.vocab, Some(bytes_per_worker)),
             added: Arc::clone(&self.added),
             added_ids: Arc::clone(&self.added_ids),
             split: Arc::clone(&self.split),
@@ -372,6 +397,7 @@ impl NemotronTokenizer {
         }
         Ok(py.detach(|| Self {
             tokenizer: self.tokenizer.clone_pristine_worker(),
+            dense: self.dense.clone(),
             added: Arc::clone(&self.added),
             added_ids: Arc::clone(&self.added_ids),
             split: Arc::clone(&self.split),

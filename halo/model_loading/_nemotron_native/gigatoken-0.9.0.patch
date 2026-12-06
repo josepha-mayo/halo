@@ -89,33 +89,407 @@
  #[pymodule]
  fn gigatoken_rs<'py>(py: Python, m: &Bound<'py, PyModule>) -> PyResult<()> {
      m.add("SpecialTokenFound", py.get_type::<SpecialTokenFound>())?;
+--- a/src/bpe/mod.rs
++++ b/src/bpe/mod.rs
+@@ -1,3 +1,4 @@
++pub(crate) mod halo_dense_cache;
+ pub(crate) mod pretoken_cache;
+ pub mod sentencepiece;
+ pub mod tiktoken;
+--- /dev/null
++++ b/src/bpe/halo_dense_cache.rs
+@@ -0,0 +1,358 @@
++//! A per-worker exact cache for short Nemotron pretokens.
++//!
++//! Each 64-byte bucket holds four 16-byte entries. The original pretoken
++//! key has an unused lane between its ten data bytes and its length byte.
++//! Two vocabulary IDs and their count fit inline in that lane. Larger
++//! encodings refer to a separate arena. Cache misses use ordinary BPE.
++
++use crate::pretokenize::pretoken_key_hash;
++
++pub(crate) const MAX_KEY_BYTES: usize = 10;
++const ENTRIES_PER_BUCKET: usize = 4;
++const KEY_BYTES_BITS: u32 = 80;
++const VALUE_MASK: u128 = ((1 << 40) - 1) << KEY_BYTES_BITS;
++const KEY_MASK: u128 = !VALUE_MASK;
++const TOKEN_BITS: u32 = 17;
++const TOKEN_MASK: u64 = (1 << TOKEN_BITS) - 1;
++const MODE_SHIFT: u32 = 2 * TOKEN_BITS;
++const MODE_MASK: u64 = 3;
++const SPILL_MODE: u64 = 3;
++const SPILL_COUNT_SHIFT: u32 = MODE_SHIFT + 2;
++const EMPTY: u128 = 0;
++
++#[derive(Clone, Copy)]
++#[repr(C, align(64))]
++struct Bucket([u128; ENTRIES_PER_BUCKET]);
++
++const _: () = assert!(std::mem::size_of::<Bucket>() == 64);
++
++/// The payload of a matching slot. For an inline hit it consists of two
++/// encoded IDs and a count (one or two). For a spill it carries u32 arena
++/// offset and the count. The key's length above these fields is ignored.
++#[derive(Clone, Copy)]
++pub(crate) struct DenseValue(u64);
++
++impl DenseValue {
++    #[inline(always)]
++    fn from_slot(slot: u128) -> Self {
++        Self((slot >> KEY_BYTES_BITS) as u64)
++    }
++
++    #[inline(always)]
++    fn mode(self) -> u64 {
++        (self.0 >> MODE_SHIFT) & MODE_MASK
++    }
++
++    #[inline(always)]
++    pub(crate) fn count(self) -> usize {
++        let mode = self.mode();
++        if mode == SPILL_MODE {
++            ((self.0 >> SPILL_COUNT_SHIFT) & 15) as usize
++        } else {
++            mode as usize
++        }
++    }
++
++    /// Two contiguous u32 lanes for a store at the output cursor. Only the
++    /// first lane participates in the result when count is one.
++    #[inline(always)]
++    pub(crate) fn inline_pair(self) -> Option<u64> {
++        match self.mode() {
++            1 | 2 => {
++                let first = self.0 & TOKEN_MASK;
++                let second = (self.0 >> TOKEN_BITS) & TOKEN_MASK;
++                Some(first | (second << 32))
++            }
++            _ => None,
++        }
++    }
++}
++
++pub(crate) struct DenseCache {
++    buckets: Vec<Bucket>,
++    mask: usize,
++    occupied: usize,
++    arena: Vec<u32>,
++}
++
++fn allocate_buckets(count: usize) -> Vec<Bucket> {
++    let mut buckets = Vec::<Bucket>::with_capacity(count);
++    // Hint before writing any slot so the first faults can use huge pages.
++    // The helper only advises backing memory and permits uninitialized slots.
++    super::madvise_hugepage(
++        buckets.as_mut_ptr().cast(),
++        count * std::mem::size_of::<Bucket>(),
++    );
++    buckets
++}
++
++impl Clone for DenseCache {
++    fn clone(&self) -> Self {
++        let mut buckets = allocate_buckets(self.buckets.len());
++        buckets.extend_from_slice(&self.buckets);
++        Self {
++            buckets,
++            mask: self.mask,
++            occupied: self.occupied,
++            arena: self.arena.clone(),
++        }
++    }
++}
++
++impl DenseCache {
++    pub(crate) fn new(slots_hint: usize) -> Self {
++        let bucket_count = slots_hint.div_ceil(ENTRIES_PER_BUCKET).next_power_of_two();
++        let mut buckets = allocate_buckets(bucket_count);
++        buckets.resize(bucket_count, Bucket([EMPTY; ENTRIES_PER_BUCKET]));
++        Self {
++            buckets,
++            mask: bucket_count - 1,
++            occupied: 0,
++            arena: Vec::new(),
++        }
++    }
++
++    /// Reject the zero key used for long spans and keys whose data overlaps
++    /// the output payload. The regular encoder supplies zero-padded keys.
++    #[inline(always)]
++    pub(crate) fn supports_key(key: u128) -> bool {
++        let length = (key >> 120) as usize;
++        (1..=MAX_KEY_BYTES).contains(&length) && key & VALUE_MASK == 0
++    }
++
++    #[inline(always)]
++    pub(crate) fn prefetch_l2(&self, hash: u64) {
++        self.probe_view().prefetch_line::<false>(hash);
++    }
++
++    #[inline(always)]
++    pub(crate) fn probe_view(&self) -> DenseProbe<'_> {
++        DenseProbe { buckets: &self.buckets, mask: self.mask }
++    }
++
++    /// Unlike the bounded probe of the home bucket, this follows
++    /// collisions into subsequent buckets until an empty slot.
++    #[inline]
++    pub(crate) fn get(&self, key: u128, hash: u64) -> Option<DenseValue> {
++        if !Self::supports_key(key) {
++            return None;
++        }
++        let (bucket, index) = self.find_slot(key, hash);
++        let slot = self.buckets[bucket].0[index];
++        (slot != EMPTY).then(|| DenseValue::from_slot(slot))
++    }
++
++    /// Store current exact output, replacing any earlier value for the
++    /// same key. Caller may keep processing normally if output cannot fit.
++    pub(crate) fn insert(&mut self, key: u128, hash: u64, ids: &[u32]) -> Option<DenseValue> {
++        if !Self::supports_key(key) || !(1..=MAX_KEY_BYTES).contains(&ids.len()) {
++            return None;
++        }
++
++        let value = match ids {
++            &[first] if u64::from(first) <= TOKEN_MASK => {
++                u64::from(first) | (1 << MODE_SHIFT)
++            }
++            &[first, second] if u64::from(first | second) <= TOKEN_MASK => {
++                u64::from(first) | (u64::from(second) << TOKEN_BITS) | (2 << MODE_SHIFT)
++            }
++            _ => {
++                let offset = u32::try_from(self.arena.len()).ok()?;
++                self.arena.extend_from_slice(ids);
++                u64::from(offset)
++                    | (SPILL_MODE << MODE_SHIFT)
++                    | ((ids.len() as u64) << SPILL_COUNT_SHIFT)
++            }
++        };
++
++        let slot = key | ((value as u128) << KEY_BYTES_BITS);
++        let (mut bucket, mut index) = self.find_slot(key, hash);
++        if self.buckets[bucket].0[index] == EMPTY {
++            // One free lane per bucket on average bounds probe chains and
++            // guarantees the circular walk always encounters an empty lane.
++            if self.occupied >= self.buckets.len() * (ENTRIES_PER_BUCKET - 1) {
++                self.grow();
++                (bucket, index) = self.find_slot(key, hash);
++            }
++            self.occupied += 1;
++        }
++        self.buckets[bucket].0[index] = slot;
++        Some(DenseValue(value))
++    }
++
++    pub(crate) fn spill(&self, value: DenseValue) -> Option<&[u32]> {
++        if value.mode() != SPILL_MODE {
++            return None;
++        }
++        let offset = value.0 as u32 as usize;
++        self.arena.get(offset..offset.checked_add(value.count())?)
++    }
++
++    fn find_slot(&self, key: u128, hash: u64) -> (usize, usize) {
++        let mut index = hash as usize & self.mask;
++        loop {
++            for (lane, &slot) in self.buckets[index].0.iter().enumerate() {
++                if slot == EMPTY || slot & KEY_MASK == key {
++                    return (index, lane);
++                }
++            }
++            index = (index + 1) & self.mask;
++        }
++    }
++
++    fn grow(&mut self) {
++        let count = self.buckets.len().checked_mul(2).expect("dense pretoken cache overflows");
++        let mut new = allocate_buckets(count);
++        new.resize(count, Bucket([EMPTY; ENTRIES_PER_BUCKET]));
++        let old = std::mem::replace(&mut self.buckets, new);
++        self.mask = count - 1;
++
++        for &slot in old.iter().flat_map(|bucket| &bucket.0) {
++            if slot == EMPTY {
++                continue;
++            }
++            let key = slot & KEY_MASK;
++            let (bucket, index) = self.find_slot(key, pretoken_key_hash(key));
++            self.buckets[bucket].0[index] = slot;
++        }
++    }
++}
++
++/// A borrowed view of the live table. The borrow keeps growth from
++/// invalidating the bucket base. Reacquire the view after cold inserts.
++#[derive(Clone, Copy)]
++pub(crate) struct DenseProbe<'a> {
++    buckets: &'a [Bucket],
++    mask: usize,
++}
++
++impl DenseProbe<'_> {
++    #[inline(always)]
++    fn bucket(&self, hash: u64) -> &Bucket {
++        // SAFETY: mask is the bucket count minus one. The shared borrow
++        // keeps the immutable slice live for the duration of the view.
++        unsafe { self.buckets.get_unchecked(hash as usize & self.mask) }
++    }
++
++    #[inline(always)]
++    pub(crate) fn probe_home(&self, key: u128, hash: u64) -> Option<DenseValue> {
++        if key == 0 {
++            return None;
++        }
++        for &slot in &self.bucket(hash).0 {
++            if slot & KEY_MASK == key {
++                return Some(DenseValue::from_slot(slot));
++            }
++        }
++        None
++    }
++
++    #[inline(always)]
++    pub(crate) fn prefetch(&self, hash: u64) {
++        self.prefetch_line::<true>(hash);
++    }
++
++    #[inline(always)]
++    fn prefetch_line<const L1: bool>(&self, hash: u64) {
++        let ptr = std::ptr::from_ref(self.bucket(hash));
++        #[cfg(target_arch = "x86_64")]
++        // SAFETY: ptr is a live aligned bucket and prefetch does not modify it.
++        unsafe {
++            use core::arch::x86_64::{_MM_HINT_T0, _MM_HINT_T1, _mm_prefetch};
++            if L1 {
++                _mm_prefetch(ptr.cast(), _MM_HINT_T0);
++            } else {
++                _mm_prefetch(ptr.cast(), _MM_HINT_T1);
++            }
++        }
++        #[cfg(target_arch = "aarch64")]
++        // SAFETY: ptr is a live aligned bucket and prefetch does not modify it.
++        unsafe {
++            if L1 {
++                core::arch::asm!(
++                    "prfm pldl1keep, [{ptr}]",
++                    ptr = in(reg) ptr,
++                    options(nostack, preserves_flags, readonly)
++                );
++            } else {
++                core::arch::asm!(
++                    "prfm pldl2keep, [{ptr}]",
++                    ptr = in(reg) ptr,
++                    options(nostack, preserves_flags, readonly)
++                );
++            }
++        }
++        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
++        let _ = ptr;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn key(bytes: &[u8]) -> u128 {
++        let mut buf = [0; 16];
++        buf[..bytes.len()].copy_from_slice(bytes);
++        buf[15] = bytes.len() as u8;
++        u128::from_le_bytes(buf)
++    }
++
++    #[test]
++    fn exact_length_and_inline_outputs() {
++        let mut cache = DenseCache::new(0);
++        let one = key(b"a");
++        let two = key(b"a\0");
++        let one_hash = pretoken_key_hash(one);
++        let two_hash = pretoken_key_hash(two);
++
++        cache.insert(one, one_hash, &[0]).unwrap();
++        cache.insert(two, two_hash, &[131_071, 65_537]).unwrap();
++        let first = cache.probe_view().probe_home(one, one_hash).unwrap();
++        let second = cache.probe_view().probe_home(two, two_hash).unwrap();
++        assert_eq!((first.count(), first.inline_pair()), (1, Some(0)));
++        assert_eq!((second.count(), second.inline_pair()), (2, Some(131_071 | (65_537 << 32))));
++        assert!(cache.probe_view().probe_home(0, 0).is_none());
++        assert!(cache.insert(key(b"12345678901"), 0, &[42]).is_none());
++
++        cache.insert(one, one_hash, &[42]).unwrap();
++        assert_eq!(cache.get(one, one_hash).unwrap().inline_pair(), Some(42));
++    }
++
++    #[test]
++    fn growth_preserves_displaced_inline_entries_and_arena_ranges() {
++        let mut cache = DenseCache::new(8);
++        // The lower hash bits force a crowded home bucket on both hash arms.
++        let colliding: Vec<_> = (0..=u16::MAX)
++            .map(|n| key(&n.to_le_bytes()))
++            .filter(|&k| pretoken_key_hash(k) & 15 == 0)
++            .take(40)
++            .collect();
++        assert_eq!(colliding.len(), 40);
++        for (i, &key) in colliding.iter().enumerate() {
++            let i = i as u32;
++            cache.insert(key, pretoken_key_hash(key), &[i, i + 131_072, i + 2]).unwrap();
++        }
++
++        for (i, &key) in colliding.iter().enumerate() {
++            let i = i as u32;
++            let hash = pretoken_key_hash(key);
++            if i >= 4 {
++                assert!(cache.probe_view().probe_home(key, hash).is_none());
++            }
++            let value = cache.get(key, hash).unwrap();
++            assert_eq!(value.count(), 3);
++            assert_eq!(value.inline_pair(), None);
++            assert_eq!(cache.spill(value), Some([i, i + 131_072, i + 2].as_slice()));
++        }
++
++        let mut copy = cache.clone();
++        let key = colliding[0];
++        let hash = pretoken_key_hash(key);
++        let original_value = copy.get(key, hash).unwrap();
++        assert_eq!(copy.spill(original_value), Some([0, 131_072, 2].as_slice()));
++        copy.insert(key, hash, &[42]).unwrap();
++        assert_eq!(copy.get(key, hash).unwrap().inline_pair(), Some(42));
++        assert_eq!(cache.get(key, hash).unwrap().count(), 3);
++    }
++}
 --- a/src/bpe/tiktoken.rs
 +++ b/src/bpe/tiktoken.rs
-@@ -269,7 +269,7 @@
+@@ -1,3 +1,4 @@
++use crate::bpe::halo_dense_cache::{DenseCache, MAX_KEY_BYTES};
+ use crate::bpe::pretoken_cache::ShortPretokenCache;
+ use crate::bpe::{
+     ByteRemapping, MergeScratch, PairRankTable, SHORT_MERGE_MAX, bpe_merge_symbols_by_rank,
+@@ -269,7 +270,7 @@
          byte_remapping: Option<ByteRemapping>,
      ) -> Self {
          let vocab = vocab.into_iter().map(Into::into).collect();
 -        Self::from_tables(merges, None, vocab, byte_remapping)
-+        Self::from_tables(merges, None, vocab, byte_remapping, false, false, 0)
++        Self::from_tables(merges, None, vocab, byte_remapping, false, false, 0, 1)
      }
 
      /// Construct from an explicit-rank merge table (`ranked_merge_key(a, b)`
-@@ -282,7 +282,7 @@
+@@ -282,7 +283,7 @@
          byte_remapping: Option<ByteRemapping>,
      ) -> Self {
          let vocab = vocab.into_iter().map(Into::into).collect();
 -        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping)
-+        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping, false, false, 0)
++        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping, false, false, 0, 1)
      }
 
      /// Shared construction tail ([`Self::new`], [`Self::new_ranked`] and
-@@ -295,30 +295,48 @@
+@@ -295,30 +296,49 @@
          ranked_merges: Option<RankedMerges>,
          vocab: Vec<Arc<[u8]>>,
          byte_remapping: Option<ByteRemapping>,
 +        reachable: bool,
 +        parallel: bool,
 +        seed_min_slots: usize,
++        seed_min_bytes: usize,
      ) -> Self {
 -        let vocab_inv: HashMap<Arc<[u8]>, TokenId, rustc_hash::FxBuildHasher> = vocab
 -            .iter()
@@ -142,7 +516,7 @@
 +        let (vocab_inv, pair_ranks, seeded) = if reachable && parallel {
 +            std::thread::scope(|scope| {
 +                let pair_thread = scope.spawn(pair_table);
-+                let cache = Self::seed_reachable_vocabulary(&vocab, seed_min_slots);
++                let cache = Self::seed_reachable_vocabulary(&vocab, seed_min_slots, seed_min_bytes);
 +                (reverse_vocab(), pair_thread.join().expect("merge table thread"), Some(cache))
 +            })
 +        } else {
@@ -168,7 +542,7 @@
 -        );
 +        let pretoken_cache = seeded.unwrap_or_else(|| {
 +            if reachable {
-+                Self::seed_reachable_vocabulary(&vocab, seed_min_slots)
++                Self::seed_reachable_vocabulary(&vocab, seed_min_slots, seed_min_bytes)
 +            } else {
 +                Self::seeded_pretoken_cache(
 +                    &vocab, byte_remapping.as_ref(), pair_ranks.as_deref(), &merges,
@@ -179,18 +553,24 @@
          Tokenizer {
              merges: Arc::new(merges),
              pair_ranks,
-@@ -614,7 +632,141 @@
+@@ -614,7 +634,148 @@
          }
 
          let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
 -        Ok(Self::from_tables(merges, None, vocab, byte_remapping))
-+        Ok(Self::from_tables(merges, None, vocab, byte_remapping, false, false, 0))
++        Ok(Self::from_tables(merges, None, vocab, byte_remapping, false, false, 0, 1))
 +    }
 +
-+    fn seed_reachable_vocabulary(vocab: &[Arc<[u8]>], min_slots: usize) -> ShortPretokenCache {
-+        let mut cache = ShortPretokenCache::with_at_least(vocab.len(), min_slots);
++    fn seed_reachable_vocabulary(vocab: &[Arc<[u8]>], min_slots: usize, min_len: usize) -> ShortPretokenCache {
++        let range = min_len..=15;
++        let entries = if min_len == 1 {
++            vocab.len()
++        } else {
++            vocab.iter().filter(|token| range.contains(&token.len())).count()
++        };
++        let mut cache = ShortPretokenCache::with_at_least(entries, min_slots);
 +        for (id, token) in vocab.iter().enumerate() {
-+            if (1..=15).contains(&token.len()) {
++            if range.contains(&token.len()) {
 +                let key = pack_pretoken_key(token).expect("checked short token length");
 +                let h = pretoken_key_hash(key);
 +                let (val, ext) = pack_val_inline(&[TokenId::from(id)])
@@ -225,7 +605,7 @@
 +        parallel: bool,
 +    ) -> Result<Self> {
 +        let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
-+        Ok(Self::from_tables(merges, None, vocab, byte_remapping, audited_reachable, parallel, 0))
++        Ok(Self::from_tables(merges, None, vocab, byte_remapping, audited_reachable, parallel, 0, 1))
 +    }
 +
 +    /// The audited byte-level model honors whole-pretoken vocabulary hits
@@ -234,12 +614,13 @@
 +        merges: RankedMerges,
 +        vocab: Vec<Arc<[u8]>>,
 +        expected_bytes: Option<usize>,
++        min_seed_bytes: usize,
 +    ) -> Result<Self> {
 +        let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
 +        let vocab_inv = vocab.iter().cloned().zip((0..).map(TokenId::from)).collect();
 +        let slots = expected_bytes.map_or(0, Self::worker_cache_slots);
 +        let mut tokenizer = Self::from_tables(
-+            HashMap::default(), Some(merges), vocab, byte_remapping, true, false, slots,
++            HashMap::default(), Some(merges), vocab, byte_remapping, true, false, slots, min_seed_bytes,
 +        );
 +        tokenizer.vocab_inv = Arc::new(vocab_inv);
 +        tokenizer.ignore_merges = true;
@@ -322,7 +703,7 @@
      }
 
      /// Create a new tokenizer sharing the same model data but with a
-@@ -636,19 +788,7 @@
+@@ -636,19 +797,7 @@
      /// requirement and the workload estimate resolve to one table
      /// construction (whichever is larger).
      pub(crate) fn fork_sized(&self, expected_bytes: usize) -> Self {
@@ -343,7 +724,7 @@
          let arena_cap = (expected_bytes / 256).min(1 << 24);
          let long_cap = (expected_bytes / 8192).min(1 << 20);
          let mut token_arena = Vec::with_capacity(arena_cap);
-@@ -698,6 +838,34 @@
+@@ -698,6 +847,34 @@
          }
      }
 
@@ -378,7 +759,7 @@
      /// Loader-phase mutator: like every `Tokenizer` mutation, this must
      /// run before any `WorkerPool` forks workers from this tokenizer —
      /// already-forked workers keep the old state (see [`WorkerPool`]).
-@@ -1012,7 +1180,7 @@
+@@ -1012,7 +1189,7 @@
                  break;
              }
              out.clear();
@@ -387,7 +768,150 @@
              let mut start = 0;
              for &end in &ends[..n] {
                  // SAFETY: TokenId is repr(transparent) over u32, and the
-@@ -1046,7 +1214,23 @@
+@@ -1029,6 +1206,142 @@
+                 break;
+             }
+         }
++    }
++
++    /// Seed direct whole-pretoken hits under Nemotron's ignore-merges
++    /// rule. Vocabulary bytes are unpadded, so build keys by copying.
++    pub(crate) fn dense_seed(vocab: &[Arc<[u8]>], bytes: Option<usize>) -> Option<DenseCache> {
++        if vocab.len() > 1 << 17 {
++            return None;
++        }
++        let slots = bytes.map_or(0, Self::worker_cache_slots);
++        let mut cache = DenseCache::new(slots.max((vocab.len() * 4).div_ceil(3)));
++        for (id, token) in vocab.iter().enumerate() {
++            if (1..=MAX_KEY_BYTES).contains(&token.len()) {
++                let mut key = [0; 16];
++                key[..token.len()].copy_from_slice(token);
++                key[15] = token.len() as u8;
++                let key = u128::from_le_bytes(key);
++                cache.insert(key, pretoken_key_hash(key), &[id as u32]);
++            }
++        }
++        Some(cache)
++    }
++
++    pub(crate) fn memoized_encode_dense<'i>(
++        &mut self,
++        dense: &mut DenseCache,
++        mut pretokens: impl PretokenSpans<'i>,
++        out: &mut Vec<u32>,
++    ) {
++        let mut batch = SpanBatch::new();
++        loop {
++            let n = pretokens.fill_spans_keyed(&mut batch, &|hash| dense.prefetch_l2(hash));
++            if n == 0 {
++                return;
++            }
++            self.emit_dense(&batch, n, out, dense);
++            if n < PRETOKEN_CHUNK {
++                return;
++            }
++        }
++    }
++
++    #[inline(always)]
++    fn emit_dense(&mut self, batch: &SpanBatch<'_>, n: usize, out: &mut Vec<u32>, dense: &mut DenseCache) {
++        const LOOKAHEAD: usize = 16;
++        const _: () = assert!(LOOKAHEAD <= crate::pretokenize::SPAN_BATCH_SLACK);
++        const DENSE_LIMIT: u128 = ((MAX_KEY_BYTES + 1) as u128) << 120;
++        assert!(n <= PRETOKEN_CHUNK);
++        out.reserve(4 * n);
++        let mut cursor = out.len();
++        let mut dst = out.as_mut_ptr();
++        let mut view = dense.probe_view();
++        let mut wide = self.pretoken_cache.probe_view();
++        for entry in &batch.entries[..n.min(LOOKAHEAD)] {
++            view.prefetch(entry.meta);
++        }
++        for i in 0..n {
++            let ahead = batch.entries[i + LOOKAHEAD];
++            if ahead.key < DENSE_LIMIT {
++                view.prefetch(ahead.meta);
++            } else {
++                wide.prefetch(ahead.meta);
++            }
++            let (key, hash) = (batch.entries[i].key, batch.entries[i].meta);
++            if key < DENSE_LIMIT {
++                if let Some(value) = view.probe_home(key, hash)
++                    && let Some(pair) = value.inline_pair()
++                {
++                    // Both paths leave four write lanes per remaining span.
++                    unsafe { dst.add(cursor).cast::<u64>().write_unaligned(pair) };
++                    cursor += value.count();
++                    continue;
++                }
++            } else {
++                let (val, ext, matched) = wide.probe_pair_first(key, hash);
++                if matched && val & VAL_SPILL == 0 {
++                    let pair = ((val >> 8) & 0x00FF_FFFF) | (val & 0xFFFF_FFFF_0000_0000);
++                    // The four-lane slack invariant also covers the wide cache.
++                    unsafe {
++                        let p = dst.add(cursor);
++                        p.cast::<u64>().write_unaligned(pair);
++                        p.add(2).cast::<u64>().write_unaligned(ext);
++                    }
++                    cursor += (val & 0x7F) as usize;
++                    continue;
++                }
++            }
++            // The fill initialized this live entry.
++            let bytes = unsafe { batch.span(i) };
++            cursor = self.emit_dense_slow(dense, bytes, key, hash, out, cursor);
++            dst = out.as_mut_ptr();
++            view = dense.probe_view();
++            wide = self.pretoken_cache.probe_view();
++        }
++        // Every included lane was initialized before advancing cursor.
++        unsafe { out.set_len(cursor) };
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn emit_dense_slow(
++        &mut self,
++        dense: &mut DenseCache,
++        bytes: &[u8],
++        key: u128,
++        hash: u64,
++        out: &mut Vec<u32>,
++        cursor: usize,
++    ) -> usize {
++        if !DenseCache::supports_key(key) {
++            return self.probe_emit_slow(bytes, key, hash, out, cursor);
++        }
++        // The caller advanced the cursor only over initialized IDs.
++        unsafe { out.set_len(cursor) };
++        if let Some(value) = dense.get(key, hash) {
++            if let Some(ids) = dense.spill(value) {
++                out.extend_from_slice(ids);
++            } else {
++                let pair = value.inline_pair().expect("inline dense cache value");
++                out.extend_from_slice(&[pair as u32, (pair >> 32) as u32][..value.count()]);
++            }
++        } else {
++            let mut scratch = [TokenId(0); SHORT_MERGE_MAX];
++            let count = Self::seed_symbols_ranked(
++                self.byte_remapping.as_ref(),
++                self.ranked_merges.as_deref().expect("audited Nemotron merge ranks"),
++                self.ignore_merges,
++                &self.vocab_inv,
++                bytes,
++                &mut scratch,
++            );
++            let ids = token_ids_as_u32s(&scratch[..count]);
++            dense.insert(key, hash, ids);
++            out.extend_from_slice(ids);
++        }
++        out.reserve(4 * PRETOKEN_CHUNK);
++        out.len()
+     }
+
+     /// Flat variant of [`Self::memoized_encode`]: the identical token
+@@ -1046,7 +1359,23 @@
      /// of cycles, enough to cover DRAM) before its probe.
      pub fn memoized_encode_flat<'i>(
          &mut self,
@@ -412,7 +936,7 @@
          out: &mut Vec<u32>,
      ) {
          let mut batch = SpanBatch::new();
-@@ -1056,7 +1240,7 @@
+@@ -1056,7 +1385,7 @@
              if n == 0 {
                  break;
              }
@@ -421,7 +945,7 @@
              if n < PRETOKEN_CHUNK {
                  break;
              }
-@@ -1080,7 +1264,7 @@
+@@ -1080,7 +1409,7 @@
      /// slow path after any reallocation, so the two 8-byte stores are
      /// always in bounds.
      #[inline(always)]
@@ -430,7 +954,7 @@
          &mut self,
          batch: &SpanBatch<'_>,
          n: usize,
-@@ -1122,7 +1306,11 @@
+@@ -1122,7 +1451,11 @@
              // One 32-byte entry: key + meta land in a single cache line
              // (the parallel-array layout walked three load streams here).
              let (key, h) = (batch.entries[i].key, batch.entries[i].meta);
