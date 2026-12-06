@@ -10,18 +10,25 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 #[derive(Deserialize)]
-struct File {
-    model: ByteLevelModel,
+struct File<'a> {
+    #[serde(borrow)]
+    model: ByteLevelModel<'a>,
 }
 
+#[derive(Deserialize, Eq, Hash, PartialEq)]
+struct TokenText<'a>(#[serde(borrow)] Cow<'a, str>);
+
 #[derive(Deserialize)]
-struct ByteLevelModel {
-    vocab: FxHashMap<String, u32>,
-    merges: Vec<[String; 2]>,
+struct ByteLevelModel<'a> {
+    #[serde(borrow)]
+    vocab: FxHashMap<TokenText<'a>, u32>,
+    #[serde(borrow)]
+    merges: Vec<[TokenText<'a>; 2]>,
 }
 
 fn byte_alphabet() -> [u8; 324] {
@@ -40,7 +47,7 @@ fn byte_alphabet() -> [u8; 324] {
     inverse
 }
 
-fn parse_model(source: &[u8], parallel: bool) -> Result<ByteLevelModel> {
+fn parse_model(source: &[u8], parallel: bool) -> Result<ByteLevelModel<'_>> {
     if parallel {
         use memchr::memmem::{find, rfind};
         let vocab_pattern = b"\"vocab\": ";
@@ -73,8 +80,8 @@ fn load_raw_qwen(source: &[u8], audited_reachable: bool, parallel: bool) -> Resu
     let mut bytes = vec![Vec::new(); model.vocab.len()];
     for (key, id) in &model.vocab {
         let id = *id as usize;
-        ensure!(id < bytes.len() && bytes[id].is_empty() && !key.is_empty(), "invalid token id");
-        for c in key.chars() {
+        ensure!(id < bytes.len() && bytes[id].is_empty() && !key.0.is_empty(), "invalid token id");
+        for c in key.0.chars() {
             let byte = inverse.get(c as usize).ok_or_else(|| eyre::eyre!("invalid byte alphabet"))?;
             bytes[id].push(*byte);
         }

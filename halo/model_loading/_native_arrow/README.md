@@ -29,10 +29,11 @@ with their audited IDs. This avoids a separate copy of the vocabulary. The
 packed path also uses a stable native best-fit-decreasing layout, preserving
 FIFO ordering when two open bins have equal capacity.
 
-The parallel loader decodes the pinned vocabulary and merge JSON concurrently.
-After assembling merge pairs, scoped threads build the reverse vocabulary and
-pair rank table while the constructor seeds the vocabulary cache. Every
-initialization thread joins before Halo starts the packing workers.
+The loader decodes the vocabulary and merge JSON concurrently and borrows
+JSON strings when they contain no escapes. The audited encoder uses the explicit
+merge pairs and stock added-token handling. It can skip the reverse vocabulary
+index, which the generic encoder uses for ignore-merges mode. The pair-rank
+table and vocabulary cache are constructed concurrently.
 
 The competition binary exposes only the Arrow entry point. The remaining
 Gigatoken Python entry point is omitted at link time to meet the 10 MB file limit.
