@@ -269,7 +269,9 @@ def tokenize_dataset(
             batched=True,
             batch_size=512,
         )
-        _report_row_filter(len(dataset), len(tokenized), config, split_name, stage="tokenization", cause=cause, context=context)
+        _report_row_filter(
+            len(dataset), len(tokenized), config, split_name, stage="tokenization", cause=cause, context=context
+        )
     else:
         tokenized = coordinated_map(
             dataset,

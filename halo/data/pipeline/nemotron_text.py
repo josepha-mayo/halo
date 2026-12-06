@@ -35,9 +35,9 @@ def tokenize_nemotron_batch(
     texts = [text for text in rows.get(text_field, ()) if isinstance(text, str) and text]
     encoded = ()
     if texts:
-        encoded = tokenizer(
-            texts, add_special_tokens=False, truncation=False, return_attention_mask=False
-        )["input_ids"]
+        encoded = tokenizer(texts, add_special_tokens=False, truncation=False, return_attention_mask=False)[
+            "input_ids"
+        ]
     eos_id = tokenizer.eos_token_id if append_eos else None
     cap = max_length - int(eos_id is not None)
     valid = []
