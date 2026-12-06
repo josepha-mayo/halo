@@ -46,6 +46,7 @@ def test_native_nemotron_applies_explicit_merge_ranks(tokenizer_pair):
     for fragment in fragments:
         bounds.append(bounds[-1] + len(fragment))
     worker = encoder.fork_worker(sum(map(len, fragments)))
+    template = worker.copy_worker()
     for cap in (None, 0, 4):
         offsets, values = encoder.encode_batch(texts, cap, eos)
         expected = [entry.ids[:cap] + [eos] for entry in stock.encode_batch(texts, add_special_tokens=False)]
@@ -53,20 +54,40 @@ def test_native_nemotron_applies_explicit_merge_ranks(tokenizer_pair):
         flat_offsets, flat_values = worker.encode_arrow(b"".join(fragments), bounds, cap, eos)
         assert flat_offsets.tolist() == offsets.tolist()
         assert flat_values.tolist() == values.tolist()
+        cached_offsets, cached_values = template.encode_arrow(b"".join(fragments), bounds, cap, eos)
+        assert cached_offsets.tolist() == offsets.tolist()
+        assert cached_values.tolist() == values.tolist()
+    with pytest.raises(ValueError, match="Cannot copy"):
+        template.copy_worker()
 
 
-def test_nemotron_stream_keeps_document_order_and_masks(tmp_path, monkeypatch, tokenizer_pair):
+@pytest.mark.parametrize("page_version", ["1.0", "2.0"])
+def test_nemotron_stream_keeps_document_order_and_masks(tmp_path, monkeypatch, tokenizer_pair, page_version):
     stock, encoder = tokenizer_pair
     choices = [None, "", "    ", "abc café", "[e]x 123", "Καλημέρα æÄß", "\u00a0", "😀 и"]
     docs = [choices[i % len(choices)] if i % 3 else f"abc {i} " * 32 for i in range(9600)]
     input_file = tmp_path / "documents.parquet"
     pq.write_table(
-        pa.table({"text": docs}), input_file, use_dictionary=False, data_page_size=65536, write_batch_size=128
+        pa.table({"text": docs}),
+        input_file,
+        use_dictionary=False,
+        data_page_size=65536,
+        write_batch_size=128,
+        data_page_version=page_version,
     )
     dataset = load_flat_text_parquet(str(input_file))
     assert dataset is not None
 
-    monkeypatch.setattr(nemotron_stream, "native_nemotron_encoder", lambda _: encoder)
+    monkeypatch.setattr(nemotron_stream, "native_nemotron_encoder", lambda *_: encoder)
+    calls = []
+    unpack = nemotron_stream.unpack_plain_pages
+
+    def record_unpack(*args):
+        result = unpack(*args)
+        calls.append(len(args[1]))
+        return result
+
+    monkeypatch.setattr(nemotron_stream, "unpack_plain_pages", record_unpack)
     eos = stock.token_to_id("<EOF>")
     cap = 9
     result = nemotron_stream.tokenize_nemotron_parquet(dataset, "audit.json", "text", cap, eos, workers=2)
@@ -77,3 +98,4 @@ def test_nemotron_stream_keeps_document_order_and_masks(tmp_path, monkeypatch, t
     assert result["input_ids"][:] == expected
     assert result["attention_mask"][:] == [[1] * len(row) for row in expected]
     assert dataset.data.source is not None
+    assert bool(calls) == (page_version == "1.0")

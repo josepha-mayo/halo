@@ -117,13 +117,19 @@ def _struct(*fields):
 @dataclass(frozen=True, slots=True)
 class _Page:
     offset: int
+    payload: int
     end: int
     uncompressed: int
     rows: int
     encoding: int
+    definition_rle: bool
+
+    @property
+    def expanded(self):
+        return self.uncompressed - (self.payload - self.offset)
 
 
-def _page_plan(view, column, wanted_rows=6000):
+def _page_plan(view, column, wanted_bytes):
     start = column.dictionary_page_offset if column.has_dictionary_page else column.data_page_offset
     end = start + column.total_compressed_size
     if not 4 <= start <= end <= len(view):
@@ -133,27 +139,32 @@ def _page_plan(view, column, wanted_rows=6000):
     current = []
     frames = []
     accepted = 0
-    window_rows = 0
+    window_bytes = 0
     while cursor < end:
         h, payload = _read_struct(view, cursor)
         stop = payload + h[3]
         if not cursor < payload <= stop <= end or h[2] < 0:
             raise ValueError("Invalid Parquet page range")
         if h[1] == 2 and cursor == start and column.has_dictionary_page and stop == column.data_page_offset:
-            dictionary = _Page(cursor, stop, h[2] + payload - cursor, 0, 0)
+            dictionary = _Page(cursor, payload, stop, h[2] + payload - cursor, 0, 0, False)
         elif h[1] in (0, 3):
             page = h[5] if h[1] == 0 else h[8]
             rows = page[1] if h[1] == 0 else page[3]
             encoding = page[2] if h[1] == 0 else page[4]
             if not rows > 0 or (h[1] == 3 and rows != page[1]):
                 raise ValueError("Page does not consist of complete non-repeated rows")
-            current.append(_Page(cursor, stop, h[2] + payload - cursor, rows, encoding))
+            # Only PLAIN v1 frames can bypass Arrow. v2 definitions have a different layout.
+            if h[1] == 3 and encoding == _ENCODING["PLAIN"]:
+                encoding = -1
+            current.append(
+                _Page(cursor, payload, stop, h[2] + payload - cursor, rows, encoding, h[1] == 0 and page.get(3) == 3)
+            )
             accepted += rows
-            window_rows += rows
-            if window_rows >= wanted_rows:
+            window_bytes += h[2] + payload - cursor
+            if window_bytes >= wanted_bytes:
                 frames.append(tuple(current))
                 current = []
-                window_rows = 0
+                window_bytes = 0
         else:
             raise ValueError("Unsupported column page type or dictionary layout")
         cursor = stop
@@ -210,14 +221,16 @@ def decode_text_frame(pages, *, source, column, nullable, dictionary):
 
 
 def decode_ordered_frames(frames, workers, decode):
-    """Keep a bounded decoder window and publish its results in page order."""
+    """Keep workers busy and restore source order after scheduling large frames first."""
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = {i: pool.submit(decode, frame) for i, frame in enumerate(frames[:workers])}
-        for i in range(len(frames)):
-            result = pending.pop(i).result()
-            if i + workers < len(frames):
-                pending[i + workers] = pool.submit(decode, frames[i + workers])
-            yield result
+        jobs = {
+            ordinal: pool.submit(decode, frame)
+            for ordinal, frame in sorted(
+                enumerate(frames), key=lambda item: sum(page.uncompressed for page in item[1]), reverse=True
+            )
+        }
+        for ordinal in range(len(frames)):
+            yield jobs.pop(ordinal).result()
 
 
 def independent_text_pages(parquet: pq.ParquetFile, name: str, workers: int):
@@ -245,7 +258,8 @@ def independent_text_pages(parquet: pq.ParquetFile, name: str, workers: int):
     parquet.mapping.seek(0)
     view = memoryview(parquet.mapping.read_buffer()).cast("B")
     try:
-        dictionary, frames = _page_plan(view, column, wanted_rows=4000)
+        wanted_bytes = max(1, column.total_uncompressed_size // max(24, workers * 3))
+        dictionary, frames = _page_plan(view, column, wanted_bytes)
     except (IndexError, KeyError, ValueError):
         return None
     if len(frames) < 2:

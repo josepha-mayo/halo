@@ -1,6 +1,6 @@
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -27,6 +27,7 @@
+@@ -27,11 +27,13 @@
  sonic-rs = "0.5.8"
  memchr = "2.8.0"
  aho-corasick = "1.1"
@@ -8,6 +8,20 @@
  serde = { version = "1.0.228", features = ["derive"] }
  flate2 = "1.1"
  zstd = "0.13"
+ spm_precompiled = "0.1.4"
+ simdutf = "0.7.0"
++snap = "=1.1.2"
+ winnow = { version = "1", features = ["simd"] }
+ parquet = { version = "59.1.0", default-features = false, features = [
+     "arrow",
+@@ -84,6 +86,7 @@
+ fancy-regex = "0.18.0"
+ rand = "0.10"
+ simdutf = "0.7.0"
++snap = "=1.1.2"
+ tempfile = "3.27.0"
+
+
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -715,6 +715,7 @@
@@ -18,7 +32,15 @@
   "parquet",
   "priority-queue",
   "pyo3",
-@@ -1527,6 +1528,28 @@
+@@ -723,6 +724,7 @@
+  "rustc-hash",
+  "serde",
+  "simdutf",
++ "snap",
+  "sonic-rs",
+  "spm_precompiled",
+  "tempfile",
+@@ -1527,6 +1529,28 @@
  version = "1.21.4"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
@@ -49,14 +71,15 @@
  name = "oorandom"
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,7 @@
  #![feature(portable_simd)]
 
 +mod halo_arrow;
++mod halo_parquet_plain;
  pub(crate) mod batch;
  pub(crate) mod bindings;
  pub(crate) mod bpe;
-@@ -529,6 +530,9 @@
+@@ -529,6 +531,9 @@
  // Module registration
  // ---------------------------------------------------------------------------
 
@@ -73,7 +96,7 @@
      ) -> Self {
          let vocab = vocab.into_iter().map(Into::into).collect();
 -        Self::from_tables(merges, None, vocab, byte_remapping)
-+        Self::from_tables(merges, None, vocab, byte_remapping, false, false)
++        Self::from_tables(merges, None, vocab, byte_remapping, false, false, 0)
      }
 
      /// Construct from an explicit-rank merge table (`ranked_merge_key(a, b)`
@@ -82,16 +105,17 @@
      ) -> Self {
          let vocab = vocab.into_iter().map(Into::into).collect();
 -        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping)
-+        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping, false, false)
++        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping, false, false, 0)
      }
 
      /// Shared construction tail ([`Self::new`], [`Self::new_ranked`] and
-@@ -295,30 +295,47 @@
+@@ -295,30 +295,48 @@
          ranked_merges: Option<RankedMerges>,
          vocab: Vec<Arc<[u8]>>,
          byte_remapping: Option<ByteRemapping>,
 +        reachable: bool,
 +        parallel: bool,
++        seed_min_slots: usize,
      ) -> Self {
 -        let vocab_inv: HashMap<Arc<[u8]>, TokenId, rustc_hash::FxBuildHasher> = vocab
 -            .iter()
@@ -118,7 +142,7 @@
 +        let (vocab_inv, pair_ranks, seeded) = if reachable && parallel {
 +            std::thread::scope(|scope| {
 +                let pair_thread = scope.spawn(pair_table);
-+                let cache = Self::seed_reachable_vocabulary(&vocab);
++                let cache = Self::seed_reachable_vocabulary(&vocab, seed_min_slots);
 +                (reverse_vocab(), pair_thread.join().expect("merge table thread"), Some(cache))
 +            })
 +        } else {
@@ -144,7 +168,7 @@
 -        );
 +        let pretoken_cache = seeded.unwrap_or_else(|| {
 +            if reachable {
-+                Self::seed_reachable_vocabulary(&vocab)
++                Self::seed_reachable_vocabulary(&vocab, seed_min_slots)
 +            } else {
 +                Self::seeded_pretoken_cache(
 +                    &vocab, byte_remapping.as_ref(), pair_ranks.as_deref(), &merges,
@@ -155,16 +179,16 @@
          Tokenizer {
              merges: Arc::new(merges),
              pair_ranks,
-@@ -614,7 +631,119 @@
+@@ -614,7 +632,141 @@
          }
 
          let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
 -        Ok(Self::from_tables(merges, None, vocab, byte_remapping))
-+        Ok(Self::from_tables(merges, None, vocab, byte_remapping, false, false))
++        Ok(Self::from_tables(merges, None, vocab, byte_remapping, false, false, 0))
 +    }
 +
-+    fn seed_reachable_vocabulary(vocab: &[Arc<[u8]>]) -> ShortPretokenCache {
-+        let mut cache = ShortPretokenCache::with_at_least(vocab.len(), 0);
++    fn seed_reachable_vocabulary(vocab: &[Arc<[u8]>], min_slots: usize) -> ShortPretokenCache {
++        let mut cache = ShortPretokenCache::with_at_least(vocab.len(), min_slots);
 +        for (id, token) in vocab.iter().enumerate() {
 +            if (1..=15).contains(&token.len()) {
 +                let key = pack_pretoken_key(token).expect("checked short token length");
@@ -201,7 +225,7 @@
 +        parallel: bool,
 +    ) -> Result<Self> {
 +        let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
-+        Ok(Self::from_tables(merges, None, vocab, byte_remapping, audited_reachable, parallel))
++        Ok(Self::from_tables(merges, None, vocab, byte_remapping, audited_reachable, parallel, 0))
 +    }
 +
 +    /// The audited byte-level model honors whole-pretoken vocabulary hits
@@ -209,14 +233,20 @@
 +    pub(crate) fn from_halo_ranked_tables(
 +        merges: RankedMerges,
 +        vocab: Vec<Arc<[u8]>>,
++        expected_bytes: Option<usize>,
 +    ) -> Result<Self> {
 +        let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
 +        let vocab_inv = vocab.iter().cloned().zip((0..).map(TokenId::from)).collect();
++        let slots = expected_bytes.map_or(0, Self::worker_cache_slots);
 +        let mut tokenizer = Self::from_tables(
-+            HashMap::default(), Some(merges), vocab, byte_remapping, true, false,
++            HashMap::default(), Some(merges), vocab, byte_remapping, true, false, slots,
 +        );
 +        tokenizer.vocab_inv = Arc::new(vocab_inv);
 +        tokenizer.ignore_merges = true;
++        if let Some(bytes) = expected_bytes {
++            tokenizer.token_arena.reserve((bytes / 256).min(1 << 24));
++            tokenizer.pretoken_cache_long.reserve((bytes / 8192).min(1 << 20));
++        }
 +        Ok(tokenizer)
 +    }
 +
@@ -273,9 +303,127 @@
 +            }
 +        }
 +        out.truncate(limit);
++    }
++
++    fn worker_cache_slots(expected_bytes: usize) -> usize {
++        // Distinct short pretokens follow Heaps' law: ~1.3M at 1 GB and
++        // ~5.5M at 10 GB of OWT-like text gives distinct(n) ≈ 3.45·n^0.62.
++        // Size for the Heaps estimate at the table's 3/4 growth load with
++        // 1.4x headroom (self-paced chunk handout lets a fast core encode
++        // more than its even share; the margin holds a >2x-oversubscribed
++        // worker under the growth threshold before the table would resize).
++        // Still a capacity hint: the table grows past it at 3/4 load on
++        // corpora more diverse than the OWT calibration. Clamped to 2^22
++        // slots (128 MB) per worker.
++        let distinct = 3.45 * (expected_bytes as f64).powf(0.62);
++        ((distinct * (4.0 / 3.0) * 1.4) as usize)
++            .clamp(1 << 16, 1 << 22)
++            .next_power_of_two()
      }
 
      /// Create a new tokenizer sharing the same model data but with a
+@@ -636,19 +788,7 @@
+     /// requirement and the workload estimate resolve to one table
+     /// construction (whichever is larger).
+     pub(crate) fn fork_sized(&self, expected_bytes: usize) -> Self {
+-        // Distinct short pretokens follow Heaps' law: ~1.3M at 1 GB and
+-        // ~5.5M at 10 GB of OWT-like text gives distinct(n) ≈ 3.45·n^0.62.
+-        // Size for the Heaps estimate at the table's 3/4 growth load with
+-        // 1.4x headroom (self-paced chunk handout lets a fast core encode
+-        // more than its even share; the margin holds a >2x-oversubscribed
+-        // worker under the growth threshold before the table would resize).
+-        // Still a capacity hint: the table grows past it at 3/4 load on
+-        // corpora more diverse than the OWT calibration. Clamped to 2^22
+-        // slots (128 MB) per worker.
+-        let distinct = 3.45 * (expected_bytes as f64).powf(0.62);
+-        let cache_slots = ((distinct * (4.0 / 3.0) * 1.4) as usize)
+-            .clamp(1 << 16, 1 << 22)
+-            .next_power_of_two();
++        let cache_slots = Self::worker_cache_slots(expected_bytes);
+         let arena_cap = (expected_bytes / 256).min(1 << 24);
+         let long_cap = (expected_bytes / 8192).min(1 << 20);
+         let mut token_arena = Vec::with_capacity(arena_cap);
+@@ -685,6 +825,34 @@
+             pretoken_cache,
+             pretoken_cache_long: HashMap::with_capacity_and_hasher(
+                 long_cap,
++                rustc_hash::FxBuildHasher {},
++            ),
++            merge_scratch: MergeScratch::default(),
++            symbol_scratch: Vec::new(),
++            pretokenizer_type: self.pretokenizer_type,
++            added_tokens: self.added_tokens.clone(),
++            added_matcher: self.added_matcher.clone(),
++            normalize_nfc: self.normalize_nfc,
++            add_prefix_space: self.add_prefix_space,
++            ignore_merges: self.ignore_merges,
++        }
++    }
++
++    /// Duplicate the prepared cache of a worker that has never encoded text.
++    /// The caller guarantees there are no learned arena offsets in the cache.
++    pub(crate) fn clone_pristine_worker(&self) -> Self {
++        debug_assert!(self.token_arena.is_empty() && self.pretoken_cache_long.is_empty());
++        Self {
++            merges: Arc::clone(&self.merges),
++            pair_ranks: self.pair_ranks.clone(),
++            ranked_merges: self.ranked_merges.clone(),
++            vocab: Arc::clone(&self.vocab),
++            vocab_inv: Arc::clone(&self.vocab_inv),
++            byte_remapping: self.byte_remapping.clone(),
++            token_arena: Vec::with_capacity(self.token_arena.capacity()),
++            pretoken_cache: self.pretoken_cache.copy_slots(),
++            pretoken_cache_long: HashMap::with_capacity_and_hasher(
++                self.pretoken_cache_long.capacity(),
+                 rustc_hash::FxBuildHasher {},
+             ),
+             merge_scratch: MergeScratch::default(),
+--- a/src/bpe/pretoken_cache.rs
++++ b/src/bpe/pretoken_cache.rs
+@@ -62,6 +62,21 @@
+     const HUGE_PAGE: usize = 2 * 1024 * 1024;
+
+     fn new_zeroed(cap: usize) -> Self {
++        let ptr = Self::allocate(cap);
++        // SAFETY: ptr is a live allocation of cap complete Entry slots.
++        unsafe { std::ptr::write_bytes(ptr.as_ptr(), 0, cap) };
++        Self { ptr, cap }
++    }
++
++    fn copy_slots(&self) -> Self {
++        let ptr = Self::allocate(self.cap);
++        // SAFETY: both allocations contain self.cap Entry slots and are
++        // disjoint. All source slots are initialized, including empty slots.
++        unsafe { std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.cap) };
++        Self { ptr, cap: self.cap }
++    }
++
++    fn allocate(cap: usize) -> NonNull<Entry> {
+         let layout = Self::layout(cap);
+         // SAFETY: layout has nonzero size (cap >= 1).
+         let raw = unsafe { alloc(layout) };
+@@ -78,9 +93,7 @@
+         // profiling/zen5_st_profile.md §3). Madvised first, the zeroing
+         // write below faults it in as 2 MiB pages.
+         super::madvise_hugepage(raw, layout.size());
+-        // SAFETY: raw is a live allocation of exactly layout.size() bytes.
+-        unsafe { std::ptr::write_bytes(raw, 0, layout.size()) };
+-        Self { ptr, cap }
++        ptr
+     }
+
+     fn layout(cap: usize) -> Layout {
+@@ -183,6 +196,10 @@
+             cap *= 2;
+         }
+         Self::with_pow2_capacity(cap)
++    }
++
++    pub(crate) fn copy_slots(&self) -> Self {
++        Self { slots: self.slots.copy_slots(), mask: self.mask, len: self.len }
+     }
+
+     /// Address of `h`'s home pair; both slots share the addressed line.
 --- a/src/pretokenize/mod.rs
 +++ b/src/pretokenize/mod.rs
 @@ -26,7 +26,7 @@

@@ -1,6 +1,7 @@
 //! Halo's native Arrow output for the audited Nemotron-3.5 tokenizer.
 
 use crate::bpe::{ByteRemapping, Tokenizer};
+use crate::halo_parquet_plain::{DecodedPage, decode_page};
 use crate::pretokenize::{Pretoken, PretokenizerType, SpanIter};
 use crate::token::TokenId;
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -42,11 +43,11 @@ enum Pattern {
     Regex(String),
 }
 
-fn load_nemotron(source: &[u8]) -> Result<NemotronTokenizer> {
+fn load_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<NemotronTokenizer> {
     // The Python caller verified the complete tokenizer asset, including
     // ByteLevel settings, no normalization, and the literal added-token flags.
     std::thread::scope(|scope| {
-        let bpe = scope.spawn(|| load_raw_nemotron(source));
+        let bpe = scope.spawn(|| load_raw_nemotron(source, expected_bytes));
         let config: RulesFile = sonic_rs::from_slice(source)?;
         let Some(Split { pattern: Some(Pattern::Regex(pattern)) }) = config.pre_tokenizer.pretokenizers.first()
         else {
@@ -59,7 +60,7 @@ fn load_nemotron(source: &[u8]) -> Result<NemotronTokenizer> {
         let added = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(words)?;
         let split = Regex::new(pattern)?;
         let tokenizer = bpe.join().expect("Nemotron BPE loader")?;
-        Ok(NemotronTokenizer { tokenizer, added: Arc::new(added), added_ids: added_ids.into(), split: Arc::new(split), fast_chars: (pattern == NEMOTRON_SPLIT).then(|| &**UNICODE_PARITY) })
+        Ok(NemotronTokenizer { tokenizer, added: Arc::new(added), added_ids: added_ids.into(), split: Arc::new(split), fast_chars: (pattern == NEMOTRON_SPLIT).then(|| &**UNICODE_PARITY), pristine: true })
     })
 }
 
@@ -119,35 +120,41 @@ fn parse_model(source: &[u8], parallel: bool) -> Result<ByteLevelModel<'_>> {
     Ok(sonic_rs::from_slice::<File>(source)?.model)
 }
 
-fn load_raw_nemotron(source: &[u8]) -> Result<Tokenizer> {
+fn load_raw_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<Tokenizer> {
     use crate::bpe::{ranked_merge_key, tiktoken::RankedMerges};
 
     let model = parse_model(source, true)?;
-    let inverse = byte_alphabet();
-    let mut vocab = vec![Arc::<[u8]>::from([]); model.vocab.len()];
-    for (spelling, &id) in &model.vocab {
-        let dest = vocab.get_mut(id as usize).ok_or_else(|| eyre::eyre!("invalid token id"))?;
-        ensure!(dest.is_empty() && !spelling.0.is_empty(), "invalid vocabulary");
-        let bytes = spelling.0.chars().map(|c| {
-            inverse.get(c as usize).copied().ok_or_else(|| eyre::eyre!("invalid byte alphabet"))
-        }).collect::<Result<Vec<_>>>()?;
-        *dest = bytes.into();
-    }
-    let mut ranked = RankedMerges::with_capacity_and_hasher(model.merges.len(), Default::default());
-    let mut spelling = String::new();
-    for (rank, [first, second]) in model.merges.iter().enumerate() {
-        let a = *model.vocab.get(first).ok_or_else(|| eyre::eyre!("unknown left merge token"))?;
-        let b = *model.vocab.get(second).ok_or_else(|| eyre::eyre!("unknown right merge token"))?;
-        spelling.clear();
-        spelling.push_str(&first.0);
-        spelling.push_str(&second.0);
-        // The serialized byte alphabet preserves concatenation exactly.
-        let merged = *model.vocab.get(&TokenText(Cow::Borrowed(&spelling)))
-            .ok_or_else(|| eyre::eyre!("unknown merge result"))?;
-        let key = ranked_merge_key(TokenId(a), TokenId(b));
-        ensure!(ranked.insert(key, (TokenId(merged), rank as u32)).is_none(), "duplicate merge");
-    }
-    let mut tokenizer = Tokenizer::from_halo_ranked_tables(ranked, vocab)?;
+    let (ranked, vocab) = std::thread::scope(|scope| {
+        let vocab = scope.spawn(|| {
+            let inverse = byte_alphabet();
+            let mut vocab = vec![Arc::<[u8]>::from([]); model.vocab.len()];
+            for (spelling, &id) in &model.vocab {
+                let dest = vocab.get_mut(id as usize).ok_or_else(|| eyre::eyre!("invalid token id"))?;
+                ensure!(dest.is_empty() && !spelling.0.is_empty(), "invalid vocabulary");
+                let bytes = spelling.0.chars().map(|c| {
+                    inverse.get(c as usize).copied().ok_or_else(|| eyre::eyre!("invalid byte alphabet"))
+                }).collect::<Result<Vec<_>>>()?;
+                *dest = bytes.into();
+            }
+            Ok::<_, eyre::Report>(vocab)
+        });
+        let mut ranked = RankedMerges::with_capacity_and_hasher(model.merges.len(), Default::default());
+        let mut spelling = String::new();
+        for (rank, [first, second]) in model.merges.iter().enumerate() {
+            let a = *model.vocab.get(first).ok_or_else(|| eyre::eyre!("unknown left merge token"))?;
+            let b = *model.vocab.get(second).ok_or_else(|| eyre::eyre!("unknown right merge token"))?;
+            spelling.clear();
+            spelling.push_str(&first.0);
+            spelling.push_str(&second.0);
+            // The serialized byte alphabet preserves concatenation exactly.
+            let merged = *model.vocab.get(&TokenText(Cow::Borrowed(&spelling)))
+                .ok_or_else(|| eyre::eyre!("unknown merge result"))?;
+            let key = ranked_merge_key(TokenId(a), TokenId(b));
+            ensure!(ranked.insert(key, (TokenId(merged), rank as u32)).is_none(), "duplicate merge");
+        }
+        Ok::<_, eyre::Report>((ranked, vocab.join().expect("Nemotron vocabulary loader")?))
+    })?;
+    let mut tokenizer = Tokenizer::from_halo_ranked_tables(ranked, vocab, expected_bytes)?;
     tokenizer.set_pretokenizer_type(PretokenizerType::Nemotron);
     Ok(tokenizer)
 }
@@ -230,6 +237,7 @@ struct NemotronTokenizer {
     added_ids: Arc<[u32]>,
     split: Arc<Regex>,
     fast_chars: Option<&'static [bool]>,
+    pristine: bool,
 }
 
 impl NemotronTokenizer {
@@ -250,6 +258,7 @@ impl NemotronTokenizer {
     }
 
     fn encode_text(&mut self, text: &str, ids: &mut Vec<u32>) {
+        self.pristine = false;
         if memchr::memchr2(b'<', b'[', text.as_bytes()).is_none() {
             self.encode_piece(text, ids);
             return;
@@ -270,8 +279,9 @@ impl NemotronTokenizer {
 #[pymethods]
 impl NemotronTokenizer {
     #[new]
-    fn new(py: Python<'_>, source: PyBackedBytes) -> PyResult<Self> {
-        py.detach(|| load_nemotron(source.as_ref()))
+    #[pyo3(signature = (source, expected_bytes=None))]
+    fn new(py: Python<'_>, source: PyBackedBytes, expected_bytes: Option<usize>) -> PyResult<Self> {
+        py.detach(|| load_nemotron(source.as_ref(), expected_bytes))
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
@@ -283,7 +293,57 @@ impl NemotronTokenizer {
             added_ids: Arc::clone(&self.added_ids),
             split: Arc::clone(&self.split),
             fast_chars: self.fast_chars,
+            pristine: true,
         })
+    }
+
+    fn copy_worker(&self, py: Python<'_>) -> PyResult<Self> {
+        if !self.pristine {
+            return Err(PyValueError::new_err("Cannot copy a worker after it has encoded text"));
+        }
+        Ok(py.detach(|| Self {
+            tokenizer: self.tokenizer.clone_pristine_worker(),
+            added: Arc::clone(&self.added),
+            added_ids: Arc::clone(&self.added_ids),
+            split: Arc::clone(&self.split),
+            fast_chars: self.fast_chars,
+            pristine: true,
+        }))
+    }
+
+    #[pyo3(signature = (decoded, cap=None, eos=None))]
+    fn encode_plain<'py>(
+        &mut self,
+        py: Python<'py>,
+        decoded: &PlainTextFrame,
+        cap: Option<usize>,
+        eos: Option<u32>,
+    ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<u32>>)> {
+        let (offsets, ids) = py.detach(|| {
+            let mut ids = Vec::with_capacity(decoded.expanded / 4);
+            let mut offsets = Vec::with_capacity(decoded.rows + 1);
+            offsets.push(0);
+            for page in &decoded.pages {
+                for row in page.strings() {
+                    let row = row.map_err(|error| PyValueError::new_err(error.to_string()))?;
+                    if row.is_empty() {
+                        continue;
+                    }
+                    let start = ids.len();
+                    self.encode_text(row, &mut ids);
+                    if let Some(limit) = cap {
+                        ids.truncate(start.saturating_add(limit));
+                    }
+                    ids.extend(eos);
+                    if start != ids.len() {
+                        offsets.push(i32::try_from(ids.len())
+                            .map_err(|_| PyValueError::new_err("Arrow offset overflow"))?);
+                    }
+                }
+            }
+            Ok::<_, PyErr>((offsets, ids))
+        })?;
+        Ok((offsets.into_pyarray(py), ids.into_pyarray(py)))
     }
 
     /// Read immutable Arrow text bytes without constructing Python strings.
@@ -351,8 +411,43 @@ impl NemotronTokenizer {
     }
 }
 
+#[pyclass]
+struct PlainTextFrame {
+    pages: Vec<DecodedPage>,
+    rows: usize,
+    expanded: usize,
+}
+
+#[pyfunction]
+fn unpack_plain_pages(
+    py: Python<'_>,
+    text: PyBackedBytes,
+    ranges: Vec<(usize, usize, usize, usize)>,
+    nullable: bool,
+) -> PyResult<PlainTextFrame> {
+    py.detach(|| {
+        let mut pages = Vec::with_capacity(ranges.len());
+        let mut rows = 0usize;
+        let mut expanded = 0usize;
+        for (start, end, nrows, size) in ranges {
+            let compressed = text.as_ref().get(start..end)
+                .ok_or_else(|| PyValueError::new_err("Plain page is outside the frame"))?;
+            rows = rows.checked_add(nrows)
+                .ok_or_else(|| PyValueError::new_err("Plain frame row count overflow"))?;
+            expanded = expanded.checked_add(size)
+                .ok_or_else(|| PyValueError::new_err("Plain frame size overflow"))?;
+            let page = decode_page(compressed, nrows, nullable, size)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            pages.push(page);
+        }
+        Ok(PlainTextFrame { pages, rows, expanded })
+    })
+}
+
 #[pymodule]
 fn _halo_gigatoken(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NemotronTokenizer>()?;
+    module.add_class::<PlainTextFrame>()?;
+    module.add_function(wrap_pyfunction!(unpack_plain_pages, module)?)?;
     Ok(())
 }

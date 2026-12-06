@@ -6,7 +6,7 @@ To rebuild from the [Gigatoken 0.9.0 source distribution](https://pypi.org/proje
 
 ```sh
 patch -p1 < "$HALO_NEMOTRON_SOURCE/gigatoken-0.9.0.patch"
-cp "$HALO_NEMOTRON_SOURCE/halo_arrow.rs" src/
+cp "$HALO_NEMOTRON_SOURCE/halo_arrow.rs" "$HALO_NEMOTRON_SOURCE/halo_parquet_plain.rs" src/
 CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_STRIP=symbols \
   cargo build --release --lib --locked --features pyo3/extension-module
 cp target/release/libgigatoken_rs.so "$HALO_NEMOTRON_SOURCE/_halo_gigatoken.abi3.so"

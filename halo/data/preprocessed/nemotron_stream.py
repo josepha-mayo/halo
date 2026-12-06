@@ -16,6 +16,7 @@ from halo.data.pipeline.nemotron_text import (
     NemotronTokenizer,
     native_nemotron_encoder,
     nemotron_token_table,
+    unpack_plain_pages,
 )
 from halo.data.preprocessed.parquet_page_batches import (
     MappedTextParquet,
@@ -52,9 +53,10 @@ def tokenize_nemotron_parquet(
         if plan is None:
             return None
         view, column, nullable, dictionary, frames = plan
+        page_data = pa.py_buffer(view)
         decode = partial(
             decode_text_frame,
-            source=pa.py_buffer(view),
+            source=page_data,
             column=column,
             nullable=nullable,
             dictionary=dictionary,
@@ -62,30 +64,55 @@ def tokenize_nemotron_parquet(
         state = local()
         worker_count = min(workers, len(frames))
         bytes_per_worker = column.total_uncompressed_size // worker_count
-        logger.info("Streaming %d Parquet frame groups through %d Nemotron workers", len(frames), worker_count)
+
+        def is_plain(frame):
+            return unpack_plain_pages is not None and all(
+                page.encoding == 0 and (not nullable or page.definition_rle) for page in frame
+            )
+
+        logger.info(
+            "Streaming %d Parquet frames through %d Nemotron workers, with %d direct Snappy frames",
+            len(frames),
+            worker_count,
+            sum(is_plain(frame) for frame in frames),
+        )
 
         def encode(frame):
-            text = decode(frame)
+            plain = None
+            if is_plain(frame):
+                start = frame[0].payload
+                ranges = [(page.payload - start, page.end - start, page.rows, page.expanded) for page in frame]
+                try:
+                    plain = unpack_plain_pages(
+                        page_data.slice(start, frame[-1].end - start).to_pybytes(), ranges, nullable
+                    )
+                except ValueError:
+                    logger.debug("Direct decode declined a Parquet frame, using Arrow", exc_info=True)
+            if plain is None:
+                text = decode(frame)
             native = getattr(state, "encoder", None)
             if native is None:
                 model = prepared.result()
                 if model is None:
                     raise RuntimeError("The verified Nemotron tokenizer changed during preparation")
-                native = state.encoder = model.fork_worker(bytes_per_worker)
-            if text.null_count:
-                text = pc.drop_null(text)
-            _, positions, values = text.buffers()
-            bounds = np.frombuffer(positions, dtype=np.int32, count=len(text) + 1, offset=4 * text.offset)
-            start, stop = int(bounds[0]), int(bounds[-1])
-            relative = bounds - start if start else bounds
-            data = values.slice(start, stop - start).to_pybytes() if stop > start else b""
-            offsets, ids = native.encode_arrow(data, relative.tolist(), cap, eos_id)
+                native = state.encoder = model.copy_worker()
+            if plain is not None:
+                offsets, ids = native.encode_plain(plain, cap, eos_id)
+            else:
+                if text.null_count:
+                    text = pc.drop_null(text)
+                _, positions, values = text.buffers()
+                bounds = np.frombuffer(positions, dtype=np.int32, count=len(text) + 1, offset=4 * text.offset)
+                start, stop = int(bounds[0]), int(bounds[-1])
+                relative = bounds - start if start else bounds
+                data = values.slice(start, stop - start).to_pybytes() if stop > start else b""
+                offsets, ids = native.encode_arrow(data, relative.tolist(), cap, eos_id)
             return nemotron_token_table(pa.ListArray.from_arrays(offsets, pa.array(ids.view(np.int32))))
 
         with ThreadPoolExecutor(max_workers=1) as startup:
-            prepared = startup.submit(native_nemotron_encoder, tokenizer_path)
+            prepared = startup.submit(native_nemotron_encoder, tokenizer_path, bytes_per_worker)
             tables = list(decode_ordered_frames(frames, worker_count, encode))
     key = Hasher.hash(
-        (dataset._fingerprint, AUDITED_NEMOTRON_TOKENIZER_SHA256, "native-parquet-v1", text_field, cap, eos_id)
+        (dataset._fingerprint, AUDITED_NEMOTRON_TOKENIZER_SHA256, "native-parquet-v2", text_field, cap, eos_id)
     )
     return Dataset(pa.concat_tables(tables), fingerprint=key, split=dataset.split)
