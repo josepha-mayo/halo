@@ -5,7 +5,7 @@ Team lead: @josepha-mayo
 - Track `opt-nemotron`
 - Category `tokenization`
 - Reference row `nemotron-3.5-lightning-tokenization-cpu16`
-- Candidate branch `opt-nemotron-startup`
+- Submission branch [`opt-nemotron-batched-text`](https://github.com/josepha-mayo/halo/tree/opt-nemotron-batched-text)
 
 The stock Halo benchmark measured **42.377×** on RTX PRO 6000, with a median of **0.514 s** versus **21.767 s** stock. All 100,000 documents matched the stock ordered and content digests across every launch.
 
