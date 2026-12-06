@@ -238,10 +238,19 @@ def _decode_windows(view, column, nullable, dictionary, frames, workers, during_
             yield result
 
 
-def parallel_text_batches(
-    parquet: pq.ParquetFile, name: str, workers: int, *, during_read: Callable[[], None] | None = None
-) -> Iterator[pa.Array] | None:
-    """Return ordered independent ranges for a flat Snappy column when its pages permit it."""
+def decode_ordered_frames(frames, workers, decode):
+    """Keep a bounded decoder window and publish its results in page order."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = {i: pool.submit(decode, frame) for i, frame in enumerate(frames[:workers])}
+        for i in range(len(frames)):
+            result = pending.pop(i).result()
+            if i + workers < len(frames):
+                pending[i + workers] = pool.submit(decode, frames[i + workers])
+            yield result
+
+
+def independent_text_pages(parquet: pq.ParquetFile, name: str, workers: int, *, even_frames: bool = False):
+    """Identify ordered independent ranges for a flat Snappy text column."""
     if not isinstance(parquet, MappedTextParquet) or parquet.num_row_groups != 1 or workers < 2:
         return None
     if parquet.schema_arrow.field(name).type != pa.string() or parquet.schema.names.count(name) != 1:
@@ -265,10 +274,21 @@ def parallel_text_batches(
     parquet.mapping.seek(0)
     view = memoryview(parquet.mapping.read_buffer()).cast("B")
     try:
-        wanted_rows = (group.num_rows + workers - 1) // workers if during_read is not None else 4000
+        wanted_rows = (group.num_rows + workers - 1) // workers if even_frames else 4000
         dictionary, frames = _page_plan(view, column, wanted_rows=wanted_rows)
     except (IndexError, KeyError, ValueError):
         return None
     if len(frames) < 2:
         return None
-    return _decode_windows(view, column, spec.max_definition_level == 1, dictionary, frames, workers, during_read)
+    return view, column, spec.max_definition_level == 1, dictionary, frames
+
+
+def parallel_text_batches(
+    parquet: pq.ParquetFile, name: str, workers: int, *, during_read: Callable[[], None] | None = None
+) -> Iterator[pa.Array] | None:
+    """Return ordered independent ranges for a flat Snappy column when its pages permit it."""
+    plan = independent_text_pages(parquet, name, workers, even_frames=during_read is not None)
+    if plan is None:
+        return None
+    view, column, nullable, dictionary, frames = plan
+    return _decode_windows(view, column, nullable, dictionary, frames, workers, during_read)

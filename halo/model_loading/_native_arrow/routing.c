@@ -2,6 +2,7 @@
 #include <immintrin.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 static int requires_stock(const uint8_t *text, size_t index, size_t length, const uint8_t *blocked) {
     const uint8_t byte = text[index];
@@ -55,4 +56,27 @@ int halo_route_qwen(const uint8_t *source, size_t length, const int64_t *offsets
         out[row] = (uint8_t)route_span(source + left, right - left, blocked);
     }
     return 1;
+}
+
+int halo_copy_qwen_spans(const uint8_t *source, size_t source_size,
+                           const int64_t *bounds, size_t rows,
+                           uint8_t *destination, size_t capacity,
+                           int32_t *offsets, size_t *used, const uint8_t *blocked, uint8_t *route) {
+    const int has_avx2 = __builtin_cpu_supports("avx2");
+    size_t cursor = *used;
+    if (cursor > capacity) return 0;
+    for (size_t i = 0; i < rows; ++i) {
+        const int64_t left = bounds[2 * i];
+        const int64_t right = bounds[2 * i + 1];
+        if (left < 0 || right < left || (uint64_t)right > source_size) return 0;
+        const size_t width = (size_t)(right - left);
+        if (width > capacity - cursor || cursor > INT32_MAX) return 0;
+        offsets[i] = (int32_t)cursor;
+        memcpy(destination + cursor, source + left, width);
+        if (has_avx2) route[i] = (uint8_t)route_span(source + left, width, blocked);
+        cursor += width;
+    }
+    if (cursor > INT32_MAX) return 0;
+    *used = cursor;
+    return has_avx2 ? 1 : 2;
 }
