@@ -59,8 +59,17 @@ fn load_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<Nemotro
         ensure!(words.iter().all(|text| text.starts_with(['<', '['])), "unexpected added-token prefix");
         let added = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(words)?;
         let split = Regex::new(pattern)?;
+        // Build the independent character-class checks while the BPE loader runs.
+        let fast_chars = (pattern == NEMOTRON_SPLIT).then(|| &**UNICODE_PARITY);
         let tokenizer = bpe.join().expect("Nemotron BPE loader")?;
-        Ok(NemotronTokenizer { tokenizer, added: Arc::new(added), added_ids: added_ids.into(), split: Arc::new(split), fast_chars: (pattern == NEMOTRON_SPLIT).then(|| &**UNICODE_PARITY), pristine: true })
+        Ok(NemotronTokenizer {
+            tokenizer,
+            added: Arc::new(added),
+            added_ids: added_ids.into(),
+            split: Arc::new(split),
+            fast_chars,
+            pristine: true,
+        })
     })
 }
 
@@ -120,9 +129,82 @@ fn parse_model(source: &[u8], parallel: bool) -> Result<ByteLevelModel<'_>> {
     Ok(sonic_rs::from_slice::<File>(source)?.model)
 }
 
-fn load_raw_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<Tokenizer> {
-    use crate::bpe::{ranked_merge_key, tiktoken::RankedMerges};
+#[inline]
+fn resolve_merge(
+    vocab: &FxHashMap<TokenText<'_>, u32>,
+    [first, second]: &[TokenText<'_>; 2],
+    spelling: &mut String,
+) -> Result<(u64, TokenId)> {
+    use crate::bpe::ranked_merge_key;
 
+    let a = *vocab
+        .get(first)
+        .ok_or_else(|| eyre::eyre!("unknown left merge token"))?;
+    let b = *vocab
+        .get(second)
+        .ok_or_else(|| eyre::eyre!("unknown right merge token"))?;
+    spelling.clear();
+    spelling.push_str(&first.0);
+    spelling.push_str(&second.0);
+    // The serialized byte alphabet preserves concatenation exactly.
+    let merged = *vocab
+        .get(&TokenText(Cow::Borrowed(spelling)))
+        .ok_or_else(|| eyre::eyre!("unknown merge result"))?;
+    Ok((ranked_merge_key(TokenId(a), TokenId(b)), TokenId(merged)))
+}
+
+fn resolve_parallel_merges(model: &ByteLevelModel<'_>, workers: usize) -> Option<Vec<(u64, TokenId)>> {
+    let mut ordered = vec![(0, TokenId(0)); model.merges.len()];
+    let window = ordered.len().div_ceil(workers);
+    let resolved = std::thread::scope(|scope| {
+        let tasks: Vec<_> = ordered.chunks_mut(window).zip(model.merges.chunks(window))
+            .map(|(output, merges)| scope.spawn(move || {
+                let mut spelling = String::new();
+                for (value, pair) in output.iter_mut().zip(merges) {
+                    *value = resolve_merge(&model.vocab, pair, &mut spelling)?;
+                }
+                Ok::<_, eyre::Report>(())
+            }))
+            .collect();
+        let mut all_ok = true;
+        for task in tasks {
+            all_ok &= task.join().expect("Nemotron merge lookup").is_ok();
+        }
+        all_ok
+    });
+    resolved.then_some(ordered)
+}
+
+fn build_ranked_merges(model: &ByteLevelModel<'_>) -> Result<crate::bpe::tiktoken::RankedMerges> {
+    use crate::bpe::tiktoken::RankedMerges;
+
+    let mut ranked = RankedMerges::with_capacity_and_hasher(model.merges.len(), Default::default());
+    // Leave one thread for decoding the byte vocabulary. Small inputs use the
+    // direct loop because they cannot amortize the temporary ordered array.
+    let workers = std::thread::available_parallelism().map_or(1, |cpus| cpus.get())
+        .saturating_sub(1).clamp(1, 4)
+        .min((model.merges.len() / 32_768).max(1));
+
+    if workers > 1
+        && let Some(entries) = resolve_parallel_merges(model, workers)
+    {
+        // The input order defines the rank and duplicate checks. Scatter
+        // concurrent lookup results only after restoring that order.
+        for (rank, (key, merged)) in entries.into_iter().enumerate() {
+            ensure!(ranked.insert(key, (merged, rank as u32)).is_none(), "duplicate merge");
+        }
+    } else {
+        // Reproduce the sequential error order when any parallel lookup fails.
+        let mut spelling = String::new();
+        for (rank, pair) in model.merges.iter().enumerate() {
+            let (key, merged) = resolve_merge(&model.vocab, pair, &mut spelling)?;
+            ensure!(ranked.insert(key, (merged, rank as u32)).is_none(), "duplicate merge");
+        }
+    }
+    Ok(ranked)
+}
+
+fn load_raw_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<Tokenizer> {
     let model = parse_model(source, true)?;
     let (ranked, vocab) = std::thread::scope(|scope| {
         let vocab = scope.spawn(|| {
@@ -138,20 +220,7 @@ fn load_raw_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<Tok
             }
             Ok::<_, eyre::Report>(vocab)
         });
-        let mut ranked = RankedMerges::with_capacity_and_hasher(model.merges.len(), Default::default());
-        let mut spelling = String::new();
-        for (rank, [first, second]) in model.merges.iter().enumerate() {
-            let a = *model.vocab.get(first).ok_or_else(|| eyre::eyre!("unknown left merge token"))?;
-            let b = *model.vocab.get(second).ok_or_else(|| eyre::eyre!("unknown right merge token"))?;
-            spelling.clear();
-            spelling.push_str(&first.0);
-            spelling.push_str(&second.0);
-            // The serialized byte alphabet preserves concatenation exactly.
-            let merged = *model.vocab.get(&TokenText(Cow::Borrowed(&spelling)))
-                .ok_or_else(|| eyre::eyre!("unknown merge result"))?;
-            let key = ranked_merge_key(TokenId(a), TokenId(b));
-            ensure!(ranked.insert(key, (TokenId(merged), rank as u32)).is_none(), "duplicate merge");
-        }
+        let ranked = build_ranked_merges(&model)?;
         Ok::<_, eyre::Report>((ranked, vocab.join().expect("Nemotron vocabulary loader")?))
     })?;
     let mut tokenizer = Tokenizer::from_halo_ranked_tables(ranked, vocab, expected_bytes)?;
@@ -245,7 +314,7 @@ impl NemotronTokenizer {
         use crate::pretokenize::fast::FastNemotronPretokenizer;
 
         if self.fast_chars.map_or_else(|| text.is_ascii(), |allowed| fast_unicode(text, allowed)) {
-            self.tokenizer.memoized_encode_flat(FastNemotronPretokenizer::new(text.as_bytes()), ids);
+            self.tokenizer.memoized_encode_first(FastNemotronPretokenizer::new(text.as_bytes()), ids);
             return;
         }
         let spans = self.split.find_iter(text).chain(std::iter::once((text.len(), text.len())));
@@ -254,7 +323,7 @@ impl NemotronTokenizer {
             *cursor = right;
             Some(pair)
         }).flatten().filter(|piece| !piece.is_empty()).map(Pretoken);
-        self.tokenizer.memoized_encode_flat(SpanIter(pieces), ids);
+        self.tokenizer.memoized_encode_first(SpanIter(pieces), ids);
     }
 
     fn encode_text(&mut self, text: &str, ids: &mut Vec<u32>) {

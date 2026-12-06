@@ -3,7 +3,8 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from threading import local
+from heapq import heappop, heappush
+from threading import Condition, local
 
 import numpy as np
 import pyarrow as pa
@@ -20,7 +21,6 @@ from halo.data.pipeline.nemotron_text import (
 )
 from halo.data.preprocessed.parquet_page_batches import (
     MappedTextParquet,
-    decode_ordered_frames,
     decode_text_frame,
     independent_text_pages,
 )
@@ -30,8 +30,103 @@ from halo.runtime.ranks import get_global_world_size
 logger = logging.getLogger(__name__)
 
 
+def _decode_and_encode_frames(frames, workers, decode, encode, prepared):
+    """Decode up to two waves while the model loads, then drain in parallel."""
+    ordered = sorted(
+        enumerate(frames),
+        key=lambda item: sum(page.uncompressed for page in item[1]),
+        reverse=True,
+    )
+    jobs = iter(enumerate(ordered))
+    pending = []
+    results = [None] * len(frames)
+    condition = Condition()
+    # Reservations include both in-flight and buffered decoded frames.
+    startup_limit = workers * 2
+    startup_reserved = 0
+    exhausted = False
+    aborted = False
+
+    def wake(_):
+        with condition:
+            condition.notify_all()
+
+    def stop():
+        nonlocal aborted
+        with condition:
+            aborted = True
+            condition.notify_all()
+
+    def has_work():
+        return aborted or prepared.done() or (not exhausted and startup_reserved < startup_limit)
+
+    prepared.add_done_callback(wake)
+
+    def run():
+        nonlocal startup_reserved, exhausted
+        model = None
+        try:
+            while True:
+                with condition:
+                    condition.wait_for(has_work)
+                    if aborted:
+                        return
+                    ready = prepared.done()
+                    if ready and pending:
+                        _, ordinal, decoded = heappop(pending)
+                        job = None
+                    else:
+                        job = next(jobs, None)
+                        if job is None:
+                            if ready:
+                                return
+                            exhausted = True
+                            continue
+                        if not ready:
+                            startup_reserved += 1
+
+                if ready and model is None:
+                    model = prepared.result()
+                    if model is None:
+                        raise RuntimeError("The verified Nemotron tokenizer changed during preparation")
+
+                if job is not None:
+                    priority, (ordinal, frame) = job
+                    decoded = decode(frame)
+                    if not ready:
+                        with condition:
+                            if aborted:
+                                return
+                            if not prepared.done():
+                                heappush(pending, (priority, ordinal, decoded))
+                                continue
+                        model = prepared.result()
+                        if model is None:
+                            raise RuntimeError("The verified Nemotron tokenizer changed during preparation")
+
+                results[ordinal] = encode(decoded, model)
+        except BaseException:
+            stop()
+            raise
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            running = [pool.submit(run) for _ in range(workers)]
+            for thread in running:
+                thread.result()
+        except BaseException:
+            stop()
+            raise
+    return results
+
+
 def tokenize_nemotron_parquet(
-    dataset: Dataset, tokenizer_path: str, text_field: str, cap: int | None, eos_id: int | None, workers: int
+    dataset: Dataset,
+    tokenizer_path: str,
+    text_field: str,
+    cap: int | None,
+    eos_id: int | None,
+    workers: int,
 ) -> Dataset | None:
     """Emit ordered Arrow lists with only frame descriptors sent to workers."""
     source = dataset.data
@@ -77,24 +172,30 @@ def tokenize_nemotron_parquet(
             sum(is_plain(frame) for frame in frames),
         )
 
-        def encode(frame):
+        def decode_frame(frame):
             plain = None
             if is_plain(frame):
                 start = frame[0].payload
                 ranges = [(page.payload - start, page.end - start, page.rows, page.expanded) for page in frame]
                 try:
                     plain = unpack_plain_pages(
-                        page_data.slice(start, frame[-1].end - start).to_pybytes(), ranges, nullable
+                        page_data.slice(start, frame[-1].end - start).to_pybytes(),
+                        ranges,
+                        nullable,
                     )
                 except ValueError:
-                    logger.debug("Direct decode declined a Parquet frame, using Arrow", exc_info=True)
-            if plain is None:
-                text = decode(frame)
+                    logger.debug(
+                        "Direct decode declined a Parquet frame, using Arrow",
+                        exc_info=True,
+                    )
+            if plain is not None:
+                return plain, None
+            return None, decode(frame)
+
+        def encode(decoded, model):
+            plain, text = decoded
             native = getattr(state, "encoder", None)
             if native is None:
-                model = prepared.result()
-                if model is None:
-                    raise RuntimeError("The verified Nemotron tokenizer changed during preparation")
                 native = state.encoder = model.copy_worker()
             if plain is not None:
                 offsets, ids = native.encode_plain(plain, cap, eos_id)
@@ -102,7 +203,12 @@ def tokenize_nemotron_parquet(
                 if text.null_count:
                     text = pc.drop_null(text)
                 _, positions, values = text.buffers()
-                bounds = np.frombuffer(positions, dtype=np.int32, count=len(text) + 1, offset=4 * text.offset)
+                bounds = np.frombuffer(
+                    positions,
+                    dtype=np.int32,
+                    count=len(text) + 1,
+                    offset=4 * text.offset,
+                )
                 start, stop = int(bounds[0]), int(bounds[-1])
                 relative = bounds - start if start else bounds
                 data = values.slice(start, stop - start).to_pybytes() if stop > start else b""
@@ -111,8 +217,15 @@ def tokenize_nemotron_parquet(
 
         with ThreadPoolExecutor(max_workers=1) as startup:
             prepared = startup.submit(native_nemotron_encoder, tokenizer_path, bytes_per_worker)
-            tables = list(decode_ordered_frames(frames, worker_count, encode))
+            tables = _decode_and_encode_frames(frames, worker_count, decode_frame, encode, prepared)
     key = Hasher.hash(
-        (dataset._fingerprint, AUDITED_NEMOTRON_TOKENIZER_SHA256, "native-parquet-v2", text_field, cap, eos_id)
+        (
+            dataset._fingerprint,
+            AUDITED_NEMOTRON_TOKENIZER_SHA256,
+            "native-parquet-v2",
+            text_field,
+            cap,
+            eos_id,
+        )
     )
     return Dataset(pa.concat_tables(tables), fingerprint=key, split=dataset.split)

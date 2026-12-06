@@ -258,7 +258,9 @@ def independent_text_pages(parquet: pq.ParquetFile, name: str, workers: int):
     parquet.mapping.seek(0)
     view = memoryview(parquet.mapping.read_buffer()).cast("B")
     try:
-        wanted_bytes = max(1, column.total_uncompressed_size // max(24, workers * 3))
+        # Leave enough independent work for the scheduler to absorb uneven
+        # page sizes and short worker stalls near the end of the stream.
+        wanted_bytes = max(1, column.total_uncompressed_size // max(32, workers * 6))
         dictionary, frames = _page_plan(view, column, wanted_bytes)
     except (IndexError, KeyError, ValueError):
         return None

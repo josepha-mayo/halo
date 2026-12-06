@@ -268,7 +268,7 @@
 +            if n == 0 {
 +                break;
 +            }
-+            self.probe_emit_chunk(&batch, n, out, |_, _| {});
++            self.probe_emit_chunk::<false>(&batch, n, out, |_, _| {});
 +            if out.len() - start >= limit {
 +                out.truncate(start + limit);
 +                break;
@@ -297,7 +297,7 @@
 +            if n == 0 {
 +                break;
 +            }
-+            self.probe_emit_chunk(&batch, n, out, |_, _| {});
++            self.probe_emit_chunk::<false>(&batch, n, out, |_, _| {});
 +            if n < PRETOKEN_CHUNK {
 +                break;
 +            }
@@ -343,23 +343,10 @@
          let arena_cap = (expected_bytes / 256).min(1 << 24);
          let long_cap = (expected_bytes / 8192).min(1 << 20);
          let mut token_arena = Vec::with_capacity(arena_cap);
-@@ -685,6 +825,34 @@
-             pretoken_cache,
-             pretoken_cache_long: HashMap::with_capacity_and_hasher(
-                 long_cap,
-+                rustc_hash::FxBuildHasher {},
-+            ),
-+            merge_scratch: MergeScratch::default(),
-+            symbol_scratch: Vec::new(),
-+            pretokenizer_type: self.pretokenizer_type,
-+            added_tokens: self.added_tokens.clone(),
-+            added_matcher: self.added_matcher.clone(),
-+            normalize_nfc: self.normalize_nfc,
-+            add_prefix_space: self.add_prefix_space,
-+            ignore_merges: self.ignore_merges,
-+        }
-+    }
-+
+@@ -698,6 +838,34 @@
+         }
+     }
+
 +    /// Duplicate the prepared cache of a worker that has never encoded text.
 +    /// The caller guarantees there are no learned arena offsets in the cache.
 +    pub(crate) fn clone_pristine_worker(&self) -> Self {
@@ -375,9 +362,87 @@
 +            pretoken_cache: self.pretoken_cache.copy_slots(),
 +            pretoken_cache_long: HashMap::with_capacity_and_hasher(
 +                self.pretoken_cache_long.capacity(),
-                 rustc_hash::FxBuildHasher {},
-             ),
-             merge_scratch: MergeScratch::default(),
++                rustc_hash::FxBuildHasher {},
++            ),
++            merge_scratch: MergeScratch::default(),
++            symbol_scratch: Vec::new(),
++            pretokenizer_type: self.pretokenizer_type,
++            added_tokens: self.added_tokens.clone(),
++            added_matcher: self.added_matcher.clone(),
++            normalize_nfc: self.normalize_nfc,
++            add_prefix_space: self.add_prefix_space,
++            ignore_merges: self.ignore_merges,
++        }
++    }
++
+     /// Loader-phase mutator: like every `Tokenizer` mutation, this must
+     /// run before any `WorkerPool` forks workers from this tokenizer —
+     /// already-forked workers keep the old state (see [`WorkerPool`]).
+@@ -1012,7 +1180,7 @@
+                 break;
+             }
+             out.clear();
+-            self.probe_emit_chunk(&batch, n, &mut out, |i, w| ends[i] = w);
++            self.probe_emit_chunk::<false>(&batch, n, &mut out, |i, w| ends[i] = w);
+             let mut start = 0;
+             for &end in &ends[..n] {
+                 // SAFETY: TokenId is repr(transparent) over u32, and the
+@@ -1046,7 +1214,23 @@
+     /// of cycles, enough to cover DRAM) before its probe.
+     pub fn memoized_encode_flat<'i>(
+         &mut self,
+-        mut pretokens: impl PretokenSpans<'i>,
++        pretokens: impl PretokenSpans<'i>,
++        out: &mut Vec<u32>,
++    ) {
++        self.memoized_encode_flat_impl::<_, false>(pretokens, out);
++    }
++
++    pub(crate) fn memoized_encode_first<'i>(
++        &mut self,
++        pretokens: impl PretokenSpans<'i>,
++        out: &mut Vec<u32>,
++    ) {
++        self.memoized_encode_flat_impl::<_, true>(pretokens, out);
++    }
++
++    fn memoized_encode_flat_impl<'i, S: PretokenSpans<'i>, const FIRST: bool>(
++        &mut self,
++        mut pretokens: S,
+         out: &mut Vec<u32>,
+     ) {
+         let mut batch = SpanBatch::new();
+@@ -1056,7 +1240,7 @@
+             if n == 0 {
+                 break;
+             }
+-            self.probe_emit_chunk(&batch, n, out, |_, _| {});
++            self.probe_emit_chunk::<FIRST>(&batch, n, out, |_, _| {});
+             if n < PRETOKEN_CHUNK {
+                 break;
+             }
+@@ -1080,7 +1264,7 @@
+     /// slow path after any reallocation, so the two 8-byte stores are
+     /// always in bounds.
+     #[inline(always)]
+-    fn probe_emit_chunk(
++    fn probe_emit_chunk<const FIRST: bool>(
+         &mut self,
+         batch: &SpanBatch<'_>,
+         n: usize,
+@@ -1122,7 +1306,11 @@
+             // One 32-byte entry: key + meta land in a single cache line
+             // (the parallel-array layout walked three load streams here).
+             let (key, h) = (batch.entries[i].key, batch.entries[i].meta);
+-            let (val, ext, found) = table.probe_pair(key, h);
++            let (val, ext, found) = if FIRST {
++                table.probe_pair_first(key, h)
++            } else {
++                table.probe_pair(key, h)
++            };
+             // `key != 0` folds the long-pretoken route in AND guards the
+             // empty-slot sentinel (probe_pair matches key 0 against empty
+             // slots); on !found the lanes below are another entry's, dead
 --- a/src/bpe/pretoken_cache.rs
 +++ b/src/bpe/pretoken_cache.rs
 @@ -62,6 +62,21 @@
@@ -424,6 +489,28 @@
      }
 
      /// Address of `h`'s home pair; both slots share the addressed line.
+@@ -376,6 +393,21 @@
+     #[inline(always)]
+     pub(crate) fn prefetch(&self, h: u64) {
+         prefetch_line::<true>(self.pair_ptr(h));
++    }
++
++    /// Check the first home slot before reading the other slot's value lanes.
++    #[inline(always)]
++    pub(crate) fn probe_pair_first(&self, key: u128, h: u64) -> (u64, u64, bool) {
++        let p = self.pair_ptr(h);
++        // SAFETY: pair_ptr returns the even index of two live cache slots.
++        let first = unsafe { &*p };
++        if first.key == key {
++            (first.val, first.ext, true)
++        } else {
++            // SAFETY: the first slot is even and the table has even capacity.
++            let second = unsafe { &*p.add(1) };
++            (second.val, second.ext, second.key == key)
++        }
+     }
+
+     /// Branchless probe of `key`'s home pair: both compares fold into one
 --- a/src/pretokenize/mod.rs
 +++ b/src/pretokenize/mod.rs
 @@ -26,7 +26,7 @@

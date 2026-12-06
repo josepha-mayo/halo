@@ -1,4 +1,7 @@
 import json
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event, Lock
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -99,3 +102,32 @@ def test_nemotron_stream_keeps_document_order_and_masks(tmp_path, monkeypatch, t
     assert result["attention_mask"][:] == [[1] * len(row) for row in expected]
     assert dataset.data.source is not None
     assert bool(calls) == (page_version == "1.0")
+
+
+def test_decode_queue_keeps_two_waves_ready_before_model_load():
+    model = Future()
+    second_wave = Event()
+    lock = Lock()
+    decoded = []
+    frames = [(SimpleNamespace(uncompressed=size),) for size in (1, 6, 2, 7, 3, 8, 4, 5)]
+
+    def decode(frame):
+        value = frame[0].uncompressed
+        with lock:
+            decoded.append(value)
+            if len(decoded) == 4:
+                second_wave.set()
+        return value
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        task = executor.submit(
+            nemotron_stream._decode_and_encode_frames, frames, 2, decode, lambda value, _: str(value), model
+        )
+        try:
+            assert second_wave.wait(timeout=5)
+            with lock:
+                assert sorted(decoded) == [5, 6, 7, 8]
+        finally:
+            model.set_result(True)
+        # Parallel decoded values return in source order.
+        assert task.result(timeout=5) == ["1", "6", "2", "7", "3", "8", "4", "5"]
