@@ -1,0 +1,160 @@
+{
+  "summary": {
+    "default": {
+      "tokenize_s": 3.3275,
+      "load_s": 0.113,
+      "cpu_seconds": 6.1465
+    },
+    "compact": {
+      "tokenize_s": 3.5389999999999997,
+      "load_s": 0.1085,
+      "cpu_seconds": 6.563000000000001
+    }
+  },
+  "samples": [
+    {
+      "arm": "default",
+      "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+      "native_profile": {
+        "scan_worker_ns": 1630495012,
+        "emit_worker_ns": 2541120271,
+        "pretokens": 96020730,
+        "slow_routes": 1729358,
+        "max_occupied_slots": 688148,
+        "max_cache_slots": 1048576
+      },
+      "tokenize_s": 3.341,
+      "load_s": 0.113,
+      "cpu_seconds": 6.201,
+      "cgroup_cpu_seconds": null,
+      "cgroup_outside_run": [
+        3812,
+        3928,
+        4198,
+        4302,
+        4316,
+        4317,
+        4322,
+        4331,
+        6314,
+        590338
+      ],
+      "tokenized_rows": 100000,
+      "total_tokens": 104641092,
+      "tokens_per_second": 31321393.741947778,
+      "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+      "digest_columns": [
+        "input_ids"
+      ],
+      "digest_block_rows": 256
+    },
+    {
+      "arm": "compact",
+      "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+      "native_profile": {
+        "scan_worker_ns": 1781099234,
+        "emit_worker_ns": 2780171528,
+        "pretokens": 96020730,
+        "slow_routes": 2087395,
+        "max_occupied_slots": 679508,
+        "max_cache_slots": 1048576
+      },
+      "tokenize_s": 3.444,
+      "load_s": 0.11,
+      "cpu_seconds": 6.447,
+      "cgroup_cpu_seconds": null,
+      "cgroup_outside_run": [
+        3812,
+        3928,
+        4198,
+        4302,
+        4316,
+        4317,
+        4322,
+        4331,
+        6314,
+        590338
+      ],
+      "tokenized_rows": 100000,
+      "total_tokens": 104641092,
+      "tokens_per_second": 30387871.64209287,
+      "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+      "digest_columns": [
+        "input_ids"
+      ],
+      "digest_block_rows": 256
+    },
+    {
+      "arm": "compact",
+      "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+      "native_profile": {
+        "scan_worker_ns": 1894540001,
+        "emit_worker_ns": 2962863610,
+        "pretokens": 96020730,
+        "slow_routes": 2088558,
+        "max_occupied_slots": 682266,
+        "max_cache_slots": 1048576
+      },
+      "tokenize_s": 3.634,
+      "load_s": 0.107,
+      "cpu_seconds": 6.679,
+      "cgroup_cpu_seconds": null,
+      "cgroup_outside_run": [
+        3812,
+        3928,
+        4198,
+        4302,
+        4316,
+        4317,
+        4322,
+        4331,
+        6314,
+        590338
+      ],
+      "tokenized_rows": 100000,
+      "total_tokens": 104641092,
+      "tokens_per_second": 28796627.564345066,
+      "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+      "digest_columns": [
+        "input_ids"
+      ],
+      "digest_block_rows": 256
+    },
+    {
+      "arm": "default",
+      "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+      "native_profile": {
+        "scan_worker_ns": 1597449951,
+        "emit_worker_ns": 2465147754,
+        "pretokens": 96020730,
+        "slow_routes": 1732763,
+        "max_occupied_slots": 682266,
+        "max_cache_slots": 1048576
+      },
+      "tokenize_s": 3.314,
+      "load_s": 0.113,
+      "cpu_seconds": 6.092,
+      "cgroup_cpu_seconds": null,
+      "cgroup_outside_run": [
+        3812,
+        3928,
+        4198,
+        4302,
+        4316,
+        4317,
+        4322,
+        4331,
+        6314,
+        590338
+      ],
+      "tokenized_rows": 100000,
+      "total_tokens": 104641092,
+      "tokens_per_second": 31577221.055072583,
+      "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+      "digest_columns": [
+        "input_ids"
+      ],
+      "digest_block_rows": 256
+    }
+  ]
+}

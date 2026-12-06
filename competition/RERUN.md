@@ -1,16 +1,16 @@
-# Balanced-frame Nemotron tokenization for Halo
+# Nemotron tokenization with overlapped startup
 
 Team lead: @josepha-mayo
 
-The official Nemotron 3.5 Lightning reference row went from **22.073 s to 0.556 s**, a **39.668×** speedup. The 100,000-document run produced **104,641,092 tokens** on the stock Halo image with 16 pinned CPUs on one RTX PRO 6000 node.
+The official Nemotron 3.5 Lightning reference row went from **21.767 s to 0.514 s**, a **42.377×** speedup. The 100,000-document run produced **104,641,092 tokens** on the stock Halo image with 16 pinned CPUs on one RTX PRO 6000 node.
 
 ## Method
 
-Halo schedules independent Parquet frames by decoded size and retains source order on output. Workers decode Snappy PLAIN pages while the audited tokenizer prepares one cache template, then copy that template into private worker caches. The optimized path preserves the stock token IDs, masks, EOS and truncation behavior.
+Halo lets workers decode a bounded queue of independent Parquet frames while the audited tokenizer initializes. Workers check the first cache slot directly and stage ordered Arrow output. The optimized path preserves the stock token IDs, masks, EOS and truncation behavior.
 
 ## Output parity
 
-Both warm-ups and all six timed repeats produced identical document boundaries and token IDs. Median launch-to-exit time was 37.1 s stock and 15.1 s optimized.
+Both warm-ups and all six timed repeats produced identical document boundaries and token IDs. Median launch-to-exit time was 36.9 s stock and 15.2 s optimized.
 
 | Check | Value |
 | --- | --- |
@@ -18,14 +18,14 @@ Both warm-ups and all six timed repeats produced identical document boundaries a
 | Content SHA-256 | `f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804` |
 | Input Parquet SHA-256 | `6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf` |
 
-[Benchmark job](https://huggingface.co/jobs/josephmayo/6b15b0fb5f905d9800622b27) · [Official result](evidence/nemotron-balanced-frames/reference/result.json) · [Verification data](evidence/nemotron-balanced-frames/verification.json)
+[Benchmark job](https://huggingface.co/jobs/josephmayo/6b15c5245f905d980062781c) · [Official result](evidence/nemotron-overlapped-startup/reference/result.json) · [Verification data](evidence/nemotron-overlapped-startup/verification.json)
 
 ## Rerun on stock Halo
 
-From a clean checkout of `opt-nemotron-frames`, run these commands inside `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` on an RTX PRO 6000 node with 16 available CPUs. The driver stages public assets, discards one warm-up per revision and scores three interleaved repeats.
+From a clean checkout of `opt-nemotron-startup`, run these commands inside `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` on an RTX PRO 6000 node with 16 available CPUs. The driver stages public assets, discards one warm-up per revision and scores three interleaved repeats.
 
 ```bash
-git checkout --detach 6fd1c58175b014481ce1d1cf56b1ad26586400ed
+git checkout --detach 85d65657b9c5cb0ce38875342c20636e1920e139
 export PYTHONPATH="$PWD" HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 scratch=$(mktemp -d)
 export HF_HOME="$scratch/hf"

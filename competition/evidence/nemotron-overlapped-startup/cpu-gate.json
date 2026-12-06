@@ -1,0 +1,136 @@
+{
+  "summary": {
+    "verified": {
+      "tokenize_s": 2.6595,
+      "load_s": 0.1005,
+      "cpu_seconds": 8.5465
+    },
+    "startup": {
+      "tokenize_s": 2.5709999999999997,
+      "load_s": 0.10200000000000001,
+      "cpu_seconds": 8.58
+    }
+  },
+  "pin": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "samples": [
+    {
+      "arm": "verified",
+      "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+      "tokenize_s": 2.722,
+      "load_s": 0.102,
+      "cpu_seconds": 8.629,
+      "cgroup_cpu_seconds": null,
+      "cgroup_outside_run": [
+        3812,
+        3928,
+        4198,
+        4302,
+        4316,
+        4317,
+        4322,
+        4331,
+        6314,
+        590338
+      ],
+      "tokenized_rows": 100000,
+      "total_tokens": 104641092,
+      "tokens_per_second": 38445450.732244916,
+      "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+      "digest_columns": [
+        "input_ids"
+      ],
+      "digest_block_rows": 256
+    },
+    {
+      "arm": "startup",
+      "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+      "tokenize_s": 2.61,
+      "load_s": 0.101,
+      "cpu_seconds": 8.57,
+      "cgroup_cpu_seconds": null,
+      "cgroup_outside_run": [
+        3812,
+        3928,
+        4198,
+        4302,
+        4316,
+        4317,
+        4322,
+        4331,
+        6314,
+        590338
+      ],
+      "tokenized_rows": 100000,
+      "total_tokens": 104641092,
+      "tokens_per_second": 40099427.33189065,
+      "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+      "digest_columns": [
+        "input_ids"
+      ],
+      "digest_block_rows": 256
+    },
+    {
+      "arm": "startup",
+      "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+      "tokenize_s": 2.532,
+      "load_s": 0.103,
+      "cpu_seconds": 8.59,
+      "cgroup_cpu_seconds": null,
+      "cgroup_outside_run": [
+        3812,
+        3928,
+        4198,
+        4302,
+        4316,
+        4317,
+        4322,
+        4331,
+        6314,
+        590338
+      ],
+      "tokenized_rows": 100000,
+      "total_tokens": 104641092,
+      "tokens_per_second": 41320106.51162404,
+      "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+      "digest_columns": [
+        "input_ids"
+      ],
+      "digest_block_rows": 256
+    },
+    {
+      "arm": "verified",
+      "ordered_sha256": "e99bb5cf221228326f0527ca462017846ec47e8267c6008ea42925fb0ae89ac5",
+      "tokenize_s": 2.597,
+      "load_s": 0.099,
+      "cpu_seconds": 8.464,
+      "cgroup_cpu_seconds": null,
+      "cgroup_outside_run": [
+        3812,
+        3928,
+        4198,
+        4302,
+        4316,
+        4317,
+        4322,
+        4331,
+        6314,
+        590338,
+        597169,
+        597280
+      ],
+      "tokenized_rows": 100000,
+      "total_tokens": 104641092,
+      "tokens_per_second": 40288745.88947947,
+      "content_sha256": "f6aa78075f564e8613b6ae08cf685a05d70a7bf597e2ace2ef23305636bce804",
+      "digest_columns": [
+        "input_ids"
+      ],
+      "digest_block_rows": 256
+    }
+  ]
+}
