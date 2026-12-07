@@ -1,0 +1,175 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -723,6 +723,7 @@
+  "rustc-hash",
+  "serde",
+  "simdutf",
++ "snap",
+  "sonic-rs",
+  "spm_precompiled",
+  "tempfile",
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -32,6 +32,7 @@
+ zstd = "0.13"
+ spm_precompiled = "0.1.4"
+ simdutf = "0.7.0"
++snap = "=1.1.2"
+ winnow = { version = "1", features = ["simd"] }
+ parquet = { version = "59.1.0", default-features = false, features = [
+     "arrow",
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,5 +1,7 @@
+ #![feature(portable_simd)]
+
++mod halo_arrow;
++mod halo_parquet_plain;
+ pub(crate) mod batch;
+ pub(crate) mod bindings;
+ pub(crate) mod bpe;
+@@ -529,6 +531,9 @@
+ // Module registration
+ // ---------------------------------------------------------------------------
+
++// Halo uses the separate native Arrow module. Omit the upstream Python
++// entry point so unused tokenizers and file sources can be dead-stripped.
++#[cfg(any())]
+ #[pymodule]
+ fn gigatoken_rs<'py>(py: Python, m: &Bound<'py, PyModule>) -> PyResult<()> {
+     m.add("SpecialTokenFound", py.get_type::<SpecialTokenFound>())?;
+--- a/src/bpe/sentencepiece.rs
++++ b/src/bpe/sentencepiece.rs
+@@ -862,6 +862,44 @@
+     (h >> (64 - FRONT_BITS)) as usize
+ }
+
++// A hot front-cache hit usually emits one or two IDs. Inline them
++// so those hits need no third, dependent read into the token arena.
++#[derive(Clone, Copy)]
++struct FrontValue(u64);
++
++impl FrontValue {
++    const INLINE: u64 = 1 << 63;
++    const TWO: u64 = 1 << 62;
++
++    #[inline]
++    fn pack(offset: u32, ids: &[TokenId]) -> Option<Self> {
++        match ids {
++            [one] => Some(Self(Self::INLINE | u64::from(one.0))),
++            [one, two] if two.0 < 1 << 30 => Some(Self(
++                Self::INLINE | Self::TWO | u64::from(one.0) | (u64::from(two.0) << 32),
++            )),
++            _ if ids.len() < 1 << 31 => Some(Self(u64::from(offset) | ((ids.len() as u64) << 32))),
++            _ => None,
++        }
++    }
++
++    #[inline(always)]
++    fn emit(self, arena: &[TokenId], f: &mut impl FnMut(&[TokenId])) {
++        if self.0 & Self::INLINE != 0 {
++            let first = TokenId(self.0 as u32);
++            let second = TokenId(((self.0 >> 32) & 0x3FFF_FFFF) as u32);
++            let n = 1 + usize::from(self.0 & Self::TWO != 0);
++            f(&[first, second][..n]);
++        } else {
++            let start = self.0 as u32 as usize;
++            let len = (self.0 >> 32) as usize;
++            // SAFETY: arena entries were recorded after appending the
++            // corresponding token slice; the worker arena never shrinks.
++            f(unsafe { arena.get_unchecked(start..start + len) });
++        }
++    }
++}
++
+ pub struct EncodeState {
+     /// Append-only arena of encoded token IDs; cache entries are
+     /// `(offset, len)` slices into it.
+@@ -872,7 +910,7 @@
+     /// instead of a SwissTable probe into a couple-hundred-MB map. Key 0 =
+     /// empty (packed keys always carry a nonzero length tag).
+     front_keys: Vec<u128>,
+-    front_vals: Vec<(u32, u32)>,
++    front_vals: Vec<FrontValue>,
+     /// Cache for units of ≤ 15 key bytes (the overwhelming majority), keyed
+     /// by the same packed `u128` scheme as the byte-level path.
+     short: HashMap<u128, (u32, u32), FxBuildHasher>,
+@@ -889,7 +927,7 @@
+         EncodeState {
+             arena: Vec::new(),
+             front_keys: vec![0u128; 1 << FRONT_BITS],
+-            front_vals: vec![(0u32, 0u32); 1 << FRONT_BITS],
++            front_vals: vec![FrontValue(0); 1 << FRONT_BITS],
+             short: HashMap::with_hasher(FxBuildHasher),
+             long: HashMap::with_hasher(FxBuildHasher),
+             symbols: Vec::new(),
+@@ -1011,6 +1049,17 @@
+         self.encode_raw_from(state, input, SectionPos::First, f);
+     }
+
++    /// Skip literal-token matching only when the caller has ruled out
++    /// every raw added-token spelling. Normalized matches still run.
++    pub(crate) fn encode_without_literal_tokens<F: FnMut(&[TokenId])>(
++        &self,
++        state: &mut EncodeState,
++        input: &str,
++        f: &mut F,
++    ) {
++        self.encode_section_cb(state, input, SectionPos::First, f);
++    }
++
+     /// [`Self::encode_raw_cb`] with the position of the input's leading
+     /// section given explicitly: `First` for a whole document,
+     /// `Continuation` for a non-first fragment of one (see
+@@ -1327,11 +1376,8 @@
+             // SAFETY: the front arrays have 2^FRONT_BITS entries and
+             // `front_index` returns FRONT_BITS bits.
+             if unsafe { *state.front_keys.get_unchecked(front_idx) } == key {
+-                let (offset, len) = unsafe { *state.front_vals.get_unchecked(front_idx) };
+-                let start = offset as usize;
+-                // SAFETY: entries are recorded right after appending `len`
+-                // tokens at `offset`; `arena` never shrinks.
+-                f(unsafe { state.arena.get_unchecked(start..start + len as usize) });
++                let value = unsafe { *state.front_vals.get_unchecked(front_idx) };
++                value.emit(&state.arena, f);
+                 return;
+             }
+         }
+@@ -1341,15 +1387,17 @@
+             None => state.long.get(unit).copied(),
+         };
+         if let Some((offset, len)) = cached {
+-            if let Some(key) = packed {
++            let start = offset as usize;
++            // SAFETY: every cached range is inserted after appending its
++            // token IDs, and the arena never shrinks.
++            let tokens = unsafe { state.arena.get_unchecked(start..start + len as usize) };
++            if let Some(key) = packed
++                && let Some(value) = FrontValue::pack(offset, tokens)
++            {
+                 state.front_keys[front_idx] = key;
+-                state.front_vals[front_idx] = (offset, len);
++                state.front_vals[front_idx] = value;
+             }
+-            let start = offset as usize;
+-            // SAFETY: every cached (offset, len) was recorded right after
+-            // appending those `len` tokens at `offset`, and `arena` never
+-            // shrinks, so the range is always in bounds.
+-            f(unsafe { state.arena.get_unchecked(start..start + len as usize) });
++            f(tokens);
+             return;
+         }
+
+@@ -1370,8 +1418,10 @@
+         match packed {
+             Some(key) => {
+                 state.short.insert(key, (offset, len));
+-                state.front_keys[front_idx] = key;
+-                state.front_vals[front_idx] = (offset, len);
++                if let Some(value) = FrontValue::pack(offset, &state.symbols) {
++                    state.front_keys[front_idx] = key;
++                    state.front_vals[front_idx] = value;
++                }
+             }
+             None => {
+                 let key: Box<[u8]> = if virtual_prefix {

@@ -25,7 +25,10 @@ from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_m
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.gemma_stream import tokenize_gemma_parquet
+from halo.data.preprocessed.gemma_tokenizer import DeferredGemmaTokenizer
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.parquet_text_source import ParquetTextTable
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -214,6 +217,19 @@ def _bake_labels(
     )
 
 
+def _materialize_unmodified_parquet(dataset: Dataset) -> Dataset:
+    source = dataset.data
+    if (
+        isinstance(source, ParquetTextTable)
+        and source.source is not None
+        and dataset._indices is None
+        and dataset.format["type"] is None
+        and dataset.format["columns"] == dataset.column_names
+    ):
+        return source.materialize_dataset()
+    return dataset
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -231,6 +247,21 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    if type(tokenizer) is DeferredGemmaTokenizer:
+        eos = tokenizer.eos_token_id if config.append_eos else None
+        cap = config.max_length - int(eos is not None)
+        if config.pack_sequences or cap >= 0:
+            native = tokenize_gemma_parquet(
+                dataset, tokenizer.prepare_native, config.text_field,
+                None if config.pack_sequences else cap, eos, resolve_map_num_proc(config.num_proc),
+            )
+            if native is not None:
+                if len(dataset) and not len(native):
+                    raise ValueError(f"Every example in the '{split_name}' split was dropped during tokenization")
+                report_rejected_rows(len(dataset), len(native), f"tokenization of '{split_name}'")
+                return native
+        tokenizer = tokenizer.materialize()
+    dataset = _materialize_unmodified_parquet(dataset)
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),
@@ -387,6 +418,7 @@ def tokenize_vlm_dataset(
             f"diverge from the runtime render. Train these datasets through the runtime VLM path instead."
         )
     logger.info(f"Tokenizing VLM {split_name} split ({len(dataset)} examples)...")
+    dataset = _materialize_unmodified_parquet(dataset)
 
     processor = install_processor_backend(processor, config.tokenizer_backend)
     tokenizer = resolve_tokenizer(processor)

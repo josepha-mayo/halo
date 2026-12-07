@@ -5,17 +5,17 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
+- Category: tokenization
+- Reference row: gemma4-26b-a4b-tokenization-cpu16
 - Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
+- Team lead: @josepha-mayo
 - Branch of the public fork that holds the final code: <!-- for example work -->
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Halo decodes local Parquet text frames while the Gemma tokenizer loads, then sends each frame through the native SentencePiece BPE encoder. The encoder keeps worker-local token caches and writes ordered Arrow columns directly. It builds the tokenizer from the pinned public asset when the job runs.
 
 ## Result
 
@@ -25,14 +25,14 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+workdir=$(mktemp -d /tmp/halo-gemma.XXXXXXXX) && python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-tokenization-cpu16 --base 70cd62be9e925056afac9b8fa005bb72573079f8 --root "$workdir/reference" --out "$workdir/artifacts" --timeout 90
 ```
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+The encoder builds on [Gigatoken 0.9.0](https://pypi.org/project/gigatoken/0.9.0/). See [rebuild instructions](GEMMA_NATIVE_BUILD.md) for the extension.
 
 ## Limits
 
@@ -42,4 +42,4 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @josepha-mayo, 2026-12-03
