@@ -80,6 +80,48 @@ class ParquetTextTable(InMemoryTable):
         return self.__dict__[name]
 
 
+class ParquetTextDataset(Dataset):
+    """Resolve the mapped file's content fingerprint when a consumer needs it."""
+
+    @classmethod
+    def from_text_table(cls, table: ParquetTextTable, data: pa.Buffer) -> "ParquetTextDataset":
+        dataset = cls(table, fingerprint="parquet", split="train")
+        dataset._fingerprint_input = data
+        del dataset.__dict__["_fingerprint"]
+        return dataset
+
+    @property
+    def _fingerprint(self):
+        state = self.__dict__
+        if "_fingerprint" in state:
+            return state["_fingerprint"]
+        source = state.get("_fingerprint_input")
+        if source is None:
+            return state["_fingerprint"]
+
+        value = xxhash.xxh3_64_hexdigest(source)
+        # A format change may assign a fingerprint while the hash is running.
+        value = state.setdefault("_fingerprint", value)
+        state.pop("_fingerprint_input", None)
+        return value
+
+    @_fingerprint.setter
+    def _fingerprint(self, value):
+        self.__dict__["_fingerprint"] = value
+        self.__dict__.pop("_fingerprint_input", None)
+
+    def __getstate__(self):
+        fingerprint = self._fingerprint
+        state = self.__dict__.copy()
+        state["_fingerprint"] = fingerprint
+        return state
+
+    def save_to_disk(self, *args, **kwargs):
+        # Dataset.save_to_disk reads the fingerprint directly from __dict__.
+        self._fingerprint = self._fingerprint
+        return super().save_to_disk(*args, **kwargs)
+
+
 def load_flat_text_parquet(path: str) -> Dataset | None:
     """Avoid materializing plain local text that a streaming consumer may read."""
     source_type, _, filename = parse_dataset_source(path)
@@ -105,4 +147,4 @@ def load_flat_text_parquet(path: str) -> Dataset | None:
         parquet.mapping.seek(0)
         data = parquet.mapping.read_buffer()
         table = ParquetTextTable(data, schema, parquet.metadata.num_rows, source, identity)
-        return Dataset(table, fingerprint=xxhash.xxh3_64_hexdigest(data), split="train")
+        return ParquetTextDataset.from_text_table(table, data)
