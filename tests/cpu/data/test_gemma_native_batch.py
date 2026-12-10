@@ -11,8 +11,9 @@ from halo.model_loading._gemma_native._halo_gigatoken import GemmaTokenizer
 pytestmark = pytest.mark.cpu
 
 
+@pytest.mark.parametrize("aligned_front", [False, True])
 @pytest.mark.parametrize(("cap", "eos"), [(None, None), (14, 1), (0, 1)])
-def test_batched_probes_preserve_collisions_and_literal_tokens(cap, eos):
+def test_batched_probes_preserve_collisions_and_literal_tokens(cap, eos, aligned_front):
     pieces = ["<unk>", "<eos>", "<act>", "▁", "a", "b", ">", "<", "/", "é", "▁a", "ab", "▁ab", ">▁", ">▁<", ">▁</"]
     pieces.extend(f"<0x{byte:02X}>" for byte in range(256))
     tokenizer = Tokenizer(
@@ -27,8 +28,11 @@ def test_batched_probes_preserve_collisions_and_literal_tokens(cap, eos):
     tokenizer.normalizer = Replace(" ", "▁")
     tokenizer.pre_tokenizer = Split(" ", behavior="merged_with_previous")
     tokenizer.add_special_tokens([AddedToken("<act>", normalized=False, special=True)])
-    native = GemmaTokenizer(tokenizer.to_str(pretty=True).encode()).copy_worker()
+    native = GemmaTokenizer(
+        tokenizer.to_str(pretty=True).encode(), aligned_front=aligned_front
+    ).copy_worker()
     assert native.probe_batch_enabled()
+    assert native.aligned_front_enabled() == aligned_front
 
     # The two space-prefixed words hash to the same short-cache slot.
     words = ("antinuuk", "rqbhrlvj")

@@ -40,7 +40,7 @@
      m.add("SpecialTokenFound", py.get_type::<SpecialTokenFound>())?;
 --- a/src/bpe/sentencepiece.rs
 +++ b/src/bpe/sentencepiece.rs
-@@ -862,6 +862,102 @@
+@@ -862,17 +862,185 @@
      (h >> (64 - FRONT_BITS)) as usize
  }
  
@@ -140,19 +140,100 @@
 +    }
 +}
 +
++// Two aligned slots fit a 64-byte cache line. A prefetch of the key
++// therefore also fetches its complete value.
++#[repr(C, align(32))]
++struct FrontEntry {
++    key: u128,
++    value: FrontValue,
++}
++
++const _: () = assert!(
++    std::mem::size_of::<FrontEntry>() == 32 && std::mem::align_of::<FrontEntry>() == 32
++);
++
++struct FrontCache {
++    keys: Vec<u128>,
++    vals: Vec<FrontValue>,
++    aligned: Box<[FrontEntry]>,
++}
++
++impl FrontCache {
++    fn new(aligned: bool) -> Self {
++        if aligned {
++            // SAFETY: zero is a valid key and value, and denotes an empty
++            // slot. Zero allocation avoids writing every page at startup.
++            let entries = unsafe { Box::<[FrontEntry]>::new_zeroed_slice(1 << FRONT_BITS).assume_init() };
++            Self { keys: Vec::new(), vals: Vec::new(), aligned: entries }
++        } else {
++            Self {
++                keys: vec![0u128; 1 << FRONT_BITS],
++                vals: vec![FrontValue(0); 1 << FRONT_BITS],
++                aligned: Box::default(),
++            }
++        }
++    }
++
++    #[inline(always)]
++    unsafe fn probe<const ALIGNED: bool>(&self, index: usize, key: u128) -> Option<FrontValue> {
++        // SAFETY: callers use front_index on a nonzero key and select the
++        // variant whose array was allocated with 2^FRONT_BITS entries.
++        if ALIGNED {
++            let entry = unsafe { self.aligned.get_unchecked(index) };
++            (entry.key == key).then(|| entry.value)
++        } else {
++            (unsafe { *self.keys.get_unchecked(index) } == key)
++                .then(|| unsafe { *self.vals.get_unchecked(index) })
++        }
++    }
++
++    fn set<const ALIGNED: bool>(&mut self, index: usize, key: u128, value: FrontValue) {
++        if ALIGNED {
++            self.aligned[index] = FrontEntry { key, value };
++        } else {
++            self.keys[index] = key;
++            self.vals[index] = value;
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    #[inline(always)]
++    unsafe fn prefetch<const ALIGNED: bool>(&self, index: usize) {
++        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
++        // SAFETY: as for probe, the selected arrays are live and the
++        // index was bounded by front_index.
++        unsafe {
++            if ALIGNED {
++                _mm_prefetch(self.aligned.as_ptr().add(index).cast(), _MM_HINT_T0);
++            } else {
++                _mm_prefetch(self.keys.as_ptr().add(index).cast(), _MM_HINT_T0);
++                _mm_prefetch(self.vals.as_ptr().add(index).cast(), _MM_HINT_T0);
++            }
++        }
++    }
++
++    #[cfg(not(target_arch = "x86_64"))]
++    unsafe fn prefetch<const ALIGNED: bool>(&self, _: usize) {}
++}
++
  pub struct EncodeState {
      /// Append-only arena of encoded token IDs; cache entries are
      /// `(offset, len)` slices into it.
-@@ -872,7 +968,7 @@
-     /// instead of a SwissTable probe into a couple-hundred-MB map. Key 0 =
-     /// empty (packed keys always carry a nonzero length tag).
-     front_keys: Vec<u128>,
+     arena: Vec<TokenId>,
+-    /// Direct-mapped front cache in front of `short`, split
+-    /// structure-of-arrays so a probe touches only the 16 MB key array
+-    /// (values load on hit). Zipf-hot units resolve here with one compare
+-    /// instead of a SwissTable probe into a couple-hundred-MB map. Key 0 =
+-    /// empty (packed keys always carry a nonzero length tag).
+-    front_keys: Vec<u128>,
 -    front_vals: Vec<(u32, u32)>,
-+    front_vals: Vec<FrontValue>,
++    /// Direct-mapped front cache in front of `short`. Key 0 denotes an
++    /// empty slot because packed nonempty units carry a length tag.
++    front: FrontCache,
      /// Cache for units of ≤ 15 key bytes (the overwhelming majority), keyed
      /// by the same packed `u128` scheme as the byte-level path.
      short: HashMap<u128, (u32, u32), FxBuildHasher>,
-@@ -882,20 +978,44 @@
+@@ -882,19 +1050,33 @@
      symbols: Vec<TokenId>,
      /// Scratch for composing keys with a virtual leading space.
      key_buf: Vec<u8>,
@@ -161,22 +242,22 @@
  
  impl EncodeState {
      pub fn new() -> Self {
-+        Self::with_probe_batch(false)
++        Self::with_front_layout(false, false)
 +    }
 +
-+    pub(crate) fn with_probe_batch(probe_batch: bool) -> Self {
++    pub(crate) fn with_front_layout(probe_batch: bool, aligned_front: bool) -> Self {
++        let probe_batch = probe_batch && cfg!(target_arch = "x86_64");
          EncodeState {
              arena: Vec::new(),
-             front_keys: vec![0u128; 1 << FRONT_BITS],
+-            front_keys: vec![0u128; 1 << FRONT_BITS],
 -            front_vals: vec![(0u32, 0u32); 1 << FRONT_BITS],
-+            front_vals: vec![FrontValue(0); 1 << FRONT_BITS],
++            front: FrontCache::new(probe_batch && aligned_front),
              short: HashMap::with_hasher(FxBuildHasher),
              long: HashMap::with_hasher(FxBuildHasher),
              symbols: Vec::new(),
              key_buf: Vec::new(),
 -        }
--    }
-+            probe_batch: probe_batch && cfg!(target_arch = "x86_64"),
++            probe_batch,
 +        }
 +    }
 +
@@ -184,23 +265,12 @@
 +        self.probe_batch
 +    }
 +
-+    #[cfg(target_arch = "x86_64")]
-+    #[inline(always)]
-+    fn prefetch_front(&self, index: usize) {
-+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-+        // SAFETY: front_index yields an index within both fixed arrays.
-+        unsafe {
-+            _mm_prefetch(self.front_keys.as_ptr().add(index).cast(), _MM_HINT_T0);
-+            _mm_prefetch(self.front_vals.as_ptr().add(index).cast(), _MM_HINT_T0);
-+        }
-+    }
-+
-+    #[cfg(not(target_arch = "x86_64"))]
-+    fn prefetch_front(&self, _: usize) {}
++    pub(crate) fn aligned_front_enabled(&self) -> bool {
++        !self.front.aligned.is_empty()
+     }
  
      /// Number of cached units (for diagnostics).
-     pub fn cache_size(&self) -> usize {
-@@ -1009,6 +1129,17 @@
+@@ -1009,6 +1191,17 @@
          f: &mut F,
      ) {
          self.encode_raw_from(state, input, SectionPos::First, f);
@@ -218,7 +288,7 @@
      }
  
      /// [`Self::encode_raw_cb`] with the position of the input's leading
-@@ -1176,10 +1307,13 @@
+@@ -1176,10 +1369,33 @@
          raw: bool,
          f: &mut F,
      ) {
@@ -228,24 +298,44 @@
 -            self.encode_units_impl::<false, F>(state, bytes, virtual_prefix, f);
 +        // Very large inputs keep the direct path with native-width offsets.
 +        let batched = state.probe_batch && u32::try_from(bytes.len()).is_ok();
-+        match (raw, batched) {
-+            (true, true) => self.encode_units_impl::<true, true, F>(state, bytes, virtual_prefix, f),
-+            (false, true) => self.encode_units_impl::<false, true, F>(state, bytes, virtual_prefix, f),
-+            (true, false) => self.encode_units_impl::<true, false, F>(state, bytes, virtual_prefix, f),
-+            (false, false) => self.encode_units_impl::<false, false, F>(state, bytes, virtual_prefix, f),
++        match (raw, batched, state.aligned_front_enabled()) {
++            (true, true, true) => {
++                self.encode_units_impl::<true, true, true, F>(state, bytes, virtual_prefix, f)
++            }
++            (true, true, false) => {
++                self.encode_units_impl::<true, true, false, F>(state, bytes, virtual_prefix, f)
++            }
++            (true, false, true) => {
++                self.encode_units_impl::<true, false, true, F>(state, bytes, virtual_prefix, f)
++            }
++            (true, false, false) => {
++                self.encode_units_impl::<true, false, false, F>(state, bytes, virtual_prefix, f)
++            }
++            (false, true, true) => {
++                self.encode_units_impl::<false, true, true, F>(state, bytes, virtual_prefix, f)
++            }
++            (false, true, false) => {
++                self.encode_units_impl::<false, true, false, F>(state, bytes, virtual_prefix, f)
++            }
++            (false, false, true) => {
++                self.encode_units_impl::<false, false, true, F>(state, bytes, virtual_prefix, f)
++            }
++            (false, false, false) => {
++                self.encode_units_impl::<false, false, false, F>(state, bytes, virtual_prefix, f)
++            }
          }
      }
  
-@@ -1187,7 +1321,7 @@
+@@ -1187,7 +1403,7 @@
      /// by bit, closing a unit at each qualifying mark. Candidates are dense
      /// in natural text (~1 per 5 bytes), so the block mask is kept in a
      /// register and the per-candidate hot path is a couple of bit ops.
 -    fn encode_units_impl<const RAW: bool, F: FnMut(&[TokenId])>(
-+    fn encode_units_impl<const RAW: bool, const BATCHED: bool, F: FnMut(&[TokenId])>(
++    fn encode_units_impl<const RAW: bool, const BATCHED: bool, const ALIGNED: bool, F: FnMut(&[TokenId])>(
          &self,
          state: &mut EncodeState,
          bytes: &[u8],
-@@ -1200,6 +1334,9 @@
+@@ -1200,6 +1416,9 @@
          let mut unit_start = 0usize;
          let mut last_mark_end = usize::MAX;
          let mut first_unit = true;
@@ -255,7 +345,7 @@
  
          let splats = self.split_bytes.map(u8x16::splat);
  
-@@ -1251,12 +1388,9 @@
+@@ -1251,12 +1470,9 @@
                          && mark_pos != unit_start
                          && !self.piece_spans_boundary(bytes, mark_pos, width)
                      {
@@ -265,13 +355,13 @@
 -                            virtual_prefix && first_unit,
 -                            RAW,
 -                            f,
-+                        self.queue_or_encode::<RAW, BATCHED, F>(
++                        self.queue_or_encode::<RAW, BATCHED, ALIGNED, F>(
 +                            state, bytes, unit_start, mark_pos, tail_limit,
 +                            virtual_prefix && first_unit, &mut batch, &mut count, f,
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1272,12 +1406,9 @@
+@@ -1272,12 +1488,9 @@
                      }
                      let safe = &self.split_safe[byte as usize];
                      if safe[(prev >> 6) as usize] & (1 << (prev & 63)) != 0 {
@@ -281,13 +371,13 @@
 -                            virtual_prefix && first_unit,
 -                            RAW,
 -                            f,
-+                        self.queue_or_encode::<RAW, BATCHED, F>(
++                        self.queue_or_encode::<RAW, BATCHED, ALIGNED, F>(
 +                            state, bytes, unit_start, mark_pos, tail_limit,
 +                            virtual_prefix && first_unit, &mut batch, &mut count, f,
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1289,12 +1420,96 @@
+@@ -1289,12 +1502,99 @@
          // `unit_start` only ever advances to a mark position < len, so a
          // non-empty chunk always has a final unit.
          if unit_start < bytes.len() {
@@ -297,18 +387,18 @@
 -                virtual_prefix && first_unit,
 -                RAW,
 -                f,
-+            self.queue_or_encode::<RAW, BATCHED, F>(
++            self.queue_or_encode::<RAW, BATCHED, ALIGNED, F>(
 +                state, bytes, unit_start, bytes.len(), tail_limit,
 +                virtual_prefix && first_unit, &mut batch, &mut count, f,
 +            );
 +        }
 +        if BATCHED && count != 0 {
-+            self.emit_probe_batch::<RAW, F>(state, bytes, &batch[..count], f);
++            self.emit_probe_batch::<RAW, ALIGNED, F>(state, bytes, &batch[..count], f);
 +        }
 +    }
 +
 +    #[inline(always)]
-+    fn queue_or_encode<const RAW: bool, const BATCHED: bool, F: FnMut(&[TokenId])>(
++    fn queue_or_encode<const RAW: bool, const BATCHED: bool, const ALIGNED: bool, F: FnMut(&[TokenId])>(
 +        &self,
 +        state: &mut EncodeState,
 +        bytes: &[u8],
@@ -321,7 +411,7 @@
 +        emit: &mut F,
 +    ) {
 +        if !BATCHED {
-+            self.encode_unit(state, &bytes[start..end], virtual_prefix, RAW, emit);
++            self.encode_unit::<ALIGNED, F>(state, &bytes[start..end], virtual_prefix, RAW, emit);
 +            return;
 +        }
 +
@@ -339,7 +429,9 @@
 +        }
 +        let index = front_index(key);
 +        if key != 0 {
-+            state.prefetch_front(index);
++            // SAFETY: front_index bounds the index, and the dispatch
++            // selects the layout that EncodeState allocated.
++            unsafe { state.front.prefetch::<ALIGNED>(index) };
 +        }
 +        // SAFETY: count is incremented here and reset on a full packet.
 +        unsafe { batch.get_unchecked_mut(*count) }.write(UnitProbe {
@@ -352,13 +444,13 @@
 +        });
 +        *count += 1;
 +        if *count == PROBES_PER_BATCH {
-+            self.emit_probe_batch::<RAW, F>(state, bytes, batch, emit);
++            self.emit_probe_batch::<RAW, ALIGNED, F>(state, bytes, batch, emit);
 +            *count = 0;
 +        }
 +    }
 +
 +    #[inline(never)]
-+    fn emit_probe_batch<const RAW: bool, F: FnMut(&[TokenId])>(
++    fn emit_probe_batch<const RAW: bool, const ALIGNED: bool, F: FnMut(&[TokenId])>(
 +        &self,
 +        state: &mut EncodeState,
 +        bytes: &[u8],
@@ -372,8 +464,9 @@
 +            let index = probe.index as usize;
 +            // Earlier spans can replace this slot. Read it here, in input
 +            // order, so prefetching cannot change cache state or output.
-+            if key != 0 && unsafe { *state.front_keys.get_unchecked(index) } == key {
-+                let value = unsafe { *state.front_vals.get_unchecked(index) };
++            if key != 0
++                && let Some(value) = unsafe { state.front.probe::<ALIGNED>(index, key) }
++            {
 +                value.emit(&state.arena, emit);
 +                continue;
 +            }
@@ -385,31 +478,45 @@
 +                state.key_buf.push(b' ');
 +                state.key_buf.extend_from_slice(unit);
 +            }
-+            self.encode_unit_miss(
++            self.encode_unit_miss::<ALIGNED, F>(
 +                state, unit, (key != 0).then_some(key), index, probe.virtual_prefix, RAW, emit,
              );
          }
      }
-@@ -1327,29 +1542,43 @@
-             // SAFETY: the front arrays have 2^FRONT_BITS entries and
-             // `front_index` returns FRONT_BITS bits.
-             if unsafe { *state.front_keys.get_unchecked(front_idx) } == key {
+@@ -1304,7 +1604,7 @@
+     /// byte-equal keys always encode identically), with a `b' '` prefix for
+     /// the virtual leading space.
+     #[inline]
+-    fn encode_unit<F: FnMut(&[TokenId])>(
++    fn encode_unit<const ALIGNED: bool, F: FnMut(&[TokenId])>(
+         &self,
+         state: &mut EncodeState,
+         unit: &[u8],
+@@ -1324,32 +1624,44 @@
+         let mut front_idx = 0;
+         if let Some(key) = packed {
+             front_idx = front_index(key);
+-            // SAFETY: the front arrays have 2^FRONT_BITS entries and
+-            // `front_index` returns FRONT_BITS bits.
+-            if unsafe { *state.front_keys.get_unchecked(front_idx) } == key {
 -                let (offset, len) = unsafe { *state.front_vals.get_unchecked(front_idx) };
 -                let start = offset as usize;
 -                // SAFETY: entries are recorded right after appending `len`
 -                // tokens at `offset`; `arena` never shrinks.
 -                f(unsafe { state.arena.get_unchecked(start..start + len as usize) });
-+                let value = unsafe { *state.front_vals.get_unchecked(front_idx) };
++            // SAFETY: the selected layout has 2^FRONT_BITS slots and the
++            // front index is within that range.
++            if let Some(value) = unsafe { state.front.probe::<ALIGNED>(front_idx, key) } {
 +                value.emit(&state.arena, f);
                  return;
              }
          }
-+        self.encode_unit_miss(state, unit, packed, front_idx, virtual_prefix, raw, f);
++        self.encode_unit_miss::<ALIGNED, F>(state, unit, packed, front_idx, virtual_prefix, raw, f);
 +    }
 +
 +    #[cold]
 +    #[inline(never)]
-+    fn encode_unit_miss<F: FnMut(&[TokenId])>(
++    fn encode_unit_miss<const ALIGNED: bool, F: FnMut(&[TokenId])>(
 +        &self,
 +        state: &mut EncodeState,
 +        unit: &[u8],
@@ -426,36 +533,34 @@
          };
          if let Some((offset, len)) = cached {
 -            if let Some(key) = packed {
-+            let start = offset as usize;
+-                state.front_keys[front_idx] = key;
+-                state.front_vals[front_idx] = (offset, len);
+-            }
+             let start = offset as usize;
+-            // SAFETY: every cached (offset, len) was recorded right after
+-            // appending those `len` tokens at `offset`, and `arena` never
+-            // shrinks, so the range is always in bounds.
+-            f(unsafe { state.arena.get_unchecked(start..start + len as usize) });
 +            // SAFETY: every cached range is inserted after appending its
 +            // token IDs, and the arena never shrinks.
 +            let tokens = unsafe { state.arena.get_unchecked(start..start + len as usize) };
 +            if let Some(key) = packed
 +                && let Some(value) = FrontValue::pack(offset, tokens)
 +            {
-                 state.front_keys[front_idx] = key;
--                state.front_vals[front_idx] = (offset, len);
--            }
--            let start = offset as usize;
--            // SAFETY: every cached (offset, len) was recorded right after
--            // appending those `len` tokens at `offset`, and `arena` never
--            // shrinks, so the range is always in bounds.
--            f(unsafe { state.arena.get_unchecked(start..start + len as usize) });
-+                state.front_vals[front_idx] = value;
++                state.front.set::<ALIGNED>(front_idx, key, value);
 +            }
 +            f(tokens);
              return;
          }
  
-@@ -1370,8 +1599,10 @@
+@@ -1370,8 +1682,9 @@
          match packed {
              Some(key) => {
                  state.short.insert(key, (offset, len));
 -                state.front_keys[front_idx] = key;
 -                state.front_vals[front_idx] = (offset, len);
 +                if let Some(value) = FrontValue::pack(offset, &state.symbols) {
-+                    state.front_keys[front_idx] = key;
-+                    state.front_vals[front_idx] = value;
++                    state.front.set::<ALIGNED>(front_idx, key, value);
 +                }
              }
              None => {
