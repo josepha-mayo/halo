@@ -215,14 +215,16 @@ def tokenize_gemma_parquet(
             return pa.table({"input_ids": tokens, "attention_mask": mask})
 
         try:
-            with ThreadPoolExecutor(max_workers=1) as startup:
+            with ThreadPoolExecutor(max_workers=2) as startup:
                 prepared = startup.submit(prepare_tokenizer)
+                fingerprint = startup.submit(getattr, dataset, "_fingerprint")
                 tables = _decode_and_encode_frames(frames, worker_count, decode_frame, encode, prepared)
+                source_fingerprint = fingerprint.result()
         except _UnsupportedGemmaAsset:
             return None
     key = Hasher.hash(
         (
-            dataset._fingerprint,
+            source_fingerprint,
             TOKENIZER_SHA256,
             "gemma-native-parquet",
             text_field,
