@@ -13,12 +13,19 @@ import pyarrow.parquet as pq
 
 from halo.data.preprocessed.parquet_page_batches import (
     _decode_frame,
+    _Page,
     _read_struct,
     decode_ordered_frames,
     independent_text_pages,
 )
-from halo.data.preprocessed.stream_parquet_buffers import TEXT_SLOT_BYTES, SharedText
-from halo.model_loading._native_arrow.routing import copy_and_route_qwen_spans, route_stock, span_copy_available
+from halo.data.preprocessed.stream_parquet_buffers import TEXT_SLOT_BYTES, SharedText, SharedTextSpans
+from halo.model_loading._native_arrow.routing import (
+    copy_and_route_qwen_spans,
+    route_qwen_spans,
+    route_stock,
+    span_copy_available,
+    span_routing_available,
+)
 
 try:
     _LIB = CDLL(str(Path(__file__).with_name("_plain_parquet_spans.so")))
@@ -27,6 +34,79 @@ try:
     _SPANS.restype = c_int
 except (OSError, AttributeError):
     _SPANS = None
+
+
+@dataclass(frozen=True, slots=True)
+class ParquetTextPage:
+    """A compressed page backed by the producer’s input map."""
+
+    mapped: pa.Buffer
+    column: pq.ColumnChunkMetaData
+    nullable: bool
+    dictionary: _Page | None
+    page: _Page
+
+    def decode_with_arrow(self) -> pa.ChunkedArray:
+        decoded = _decode_frame(
+            (self.page,),
+            source=memoryview(self.mapped).cast("B"),
+            column=self.column,
+            nullable=self.nullable,
+            dictionary=self.dictionary,
+        )
+        keep = pc.not_equal(decoded, "")
+        if decoded.null_count or not pc.all(keep).as_py():
+            decoded = pc.filter(decoded, keep)
+        return pa.chunked_array([decoded])
+
+
+def parquet_text_pages(parquet: pq.ParquetFile, name: str, workers: int) -> Iterator[ParquetTextPage] | None:
+    if _SPANS is None or not span_routing_available():
+        return None
+    plan = independent_text_pages(parquet, name, workers)
+    if plan is None:
+        return None
+    view, column, nullable, dictionary, frames = plan
+    if not any(page.encoding == 0 for frame in frames for page in frame):
+        return None
+    mapped = pa.py_buffer(view)
+    return (ParquetTextPage(mapped, column, nullable, dictionary, page) for frame in frames for page in frame)
+
+
+def share_plain_page(page: ParquetTextPage, storage: mmap, slot: int) -> SharedTextSpans | None:
+    if _SPANS is None or page.page.encoding != 0:
+        return None
+    header, payload = _read_struct(memoryview(page.mapped).cast("B"), page.page.offset)
+    if header[1] != 0:
+        return None
+    rows = page.page.rows
+    bounds_bytes = rows * 2 * np.dtype(np.int64).itemsize
+    data_bytes = header[2]
+    if bounds_bytes + data_bytes > TEXT_SLOT_BYTES:
+        return None
+    start = slot * TEXT_SLOT_BYTES
+    bounds = np.frombuffer(storage, dtype=np.int64, count=rows * 2, offset=start).reshape(rows, 2)
+    data = np.frombuffer(storage, dtype=np.uint8, count=data_bytes, offset=start + bounds_bytes)
+    ok = _SPANS(
+        page.mapped.address + payload,
+        page.page.end - payload,
+        data.ctypes.data,
+        data_bytes,
+        rows,
+        int(page.nullable),
+        bounds.ctypes.data,
+    )
+    if not ok:
+        return None
+
+    keep = bounds[:, 0] != bounds[:, 1]
+    if not keep.all():
+        rows = int(np.count_nonzero(keep))
+        bounds[:rows] = bounds[keep]
+    stock = np.empty(rows, dtype=np.bool_)
+    if not route_qwen_spans(data, bounds[:rows], stock):
+        return None
+    return SharedTextSpans(slot, rows, bounds_bytes, data_bytes, tuple(np.flatnonzero(stock).tolist()))
 
 
 @dataclass(frozen=True, slots=True)

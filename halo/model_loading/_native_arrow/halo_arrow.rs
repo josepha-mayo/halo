@@ -248,6 +248,39 @@ impl ArrowTokenizer {
         }
         Ok((result_offsets.into_pyarray(py), ids.into_pyarray(py)))
     }
+    // The shared source holds Parquet framing between document byte ranges.
+    #[pyo3(signature = (text, bounds, selected, /))]
+    fn encode_arrow_spans<'py>(
+        &mut self,
+        py: Python<'py>,
+        text: PyReadonlyArray1<'py, u8>,
+        bounds: PyReadonlyArray1<'py, i64>,
+        selected: Option<PyReadonlyArray1<'py, i64>>,
+    ) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<u32>>)> {
+        let text = text.as_slice()?;
+        let bounds = bounds.as_slice()?;
+        let selected = selected.as_ref().map(|values| values.as_slice()).transpose()?;
+        if bounds.len() % 2 != 0 {
+            return Err(PyValueError::new_err("Document bounds must have two coordinates per row"));
+        }
+        let count = selected.map_or(bounds.len() / 2, |rows| rows.len());
+        let mut offsets = Vec::with_capacity(count + 1);
+        let mut ids = Vec::new();
+        offsets.push(0);
+        for index in 0..count {
+            let row = selected.map_or(index, |rows| rows[index] as usize);
+            let [left, right] = *row.checked_mul(2)
+                .and_then(|start| bounds.get(start..))
+                .and_then(|rest| rest.first_chunk::<2>())
+                .ok_or_else(|| PyValueError::new_err("Document row is outside the bounds"))?;
+            let doc = text.get(left as usize..right as usize)
+                .ok_or_else(|| PyValueError::new_err("Document span is outside the text buffer"))?;
+            self.tokenizer.encode_halo_qwen_prefix(doc, &mut ids, usize::MAX);
+            offsets.push(ids.len() as i64);
+        }
+        Ok((offsets.into_pyarray(py), ids.into_pyarray(py)))
+    }
+
     #[pyo3(signature = (text, rules, limit=None))]
     fn encode_exact_stock(&mut self, text: &str, rules: &StockRules, limit: Option<usize>) -> Vec<u32> {
         let mut output = Vec::new();

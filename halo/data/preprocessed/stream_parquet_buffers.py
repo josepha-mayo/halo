@@ -39,8 +39,28 @@ class SharedText:
 
 
 @dataclass(frozen=True, slots=True)
+class SharedTextSpans:
+    """Reference exact document byte ranges within a decompressed shared page."""
+
+    slot: int
+    rows: int
+    bounds_bytes: int
+    data_bytes: int
+    stock_rows: tuple[int, ...]
+
+    def read(self, storage: mmap) -> tuple[np.ndarray, np.ndarray]:
+        start = self.slot * TEXT_SLOT_BYTES
+        bounds = np.frombuffer(storage, dtype=np.int64, count=2 * self.rows, offset=start)
+        data = np.frombuffer(storage, dtype=np.uint8, count=self.data_bytes, offset=start + self.bounds_bytes)
+        return data, bounds.reshape(self.rows, 2)
+
+
+type StagedSource = Path | SharedText | SharedTextSpans
+
+
+@dataclass(frozen=True, slots=True)
 class StagedTextInputs:
-    groups: Iterator[Path | SharedText]
+    groups: Iterator[StagedSource]
     storage: mmap
     release: Connection
 

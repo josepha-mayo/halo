@@ -255,6 +255,67 @@ def _encode_arrow_strings(values: pa.Array, encoder: QwenRawTextEncoder, capacit
     return ids
 
 
+def encode_shared_spans(
+    source: np.ndarray,
+    bounds: np.ndarray,
+    stock_positions: tuple[int, ...],
+    encoder: QwenRawTextEncoder,
+    eos_id: int,
+) -> pa.Table:
+    """Encode views of decoded Parquet bytes as ordinary full Arrow rows."""
+    direct = encoder.arrow_encoder
+    assert direct is not None
+    needs_stock = np.zeros(len(bounds), dtype=np.bool_)
+    needs_stock[list(stock_positions)] = True
+    stock_rows = np.flatnonzero(needs_stock)
+    native_rows = np.flatnonzero(~needs_stock)
+    selected = native_rows if len(stock_rows) else None
+    native_offsets, native_ids = direct.encode_arrow_spans(source, bounds.reshape(-1), selected)
+    stock = [memoryview(source)[left:right].tobytes().decode() for left, right in bounds[stock_rows]]
+    stock_tokens = _encode_bfd_documents(stock, encoder, eos_id, None) if stock else None
+    return _assemble_native_documents(
+        direct, len(bounds), eos_id, native_rows, native_offsets, native_ids, stock_rows, stock_tokens
+    )
+
+
+def _assemble_native_documents(
+    direct,
+    row_count: int,
+    eos_id: int,
+    native_rows: np.ndarray,
+    native_offsets: np.ndarray,
+    native_ids: np.ndarray,
+    stock_rows: np.ndarray,
+    stock_tokens: pa.ListArray | None,
+) -> pa.Table:
+    native_lengths = np.diff(native_offsets)
+    lengths = np.empty(row_count, dtype=np.int32)
+    lengths[native_rows] = native_lengths + 1
+    if stock_tokens is not None:
+        stock_offsets = stock_tokens.offsets.to_numpy()
+        stock_ids = stock_tokens.values.to_numpy()
+        lengths[stock_rows] = np.diff(stock_offsets)
+    offsets = np.zeros(row_count + 1, dtype=np.int64)
+    np.cumsum(lengths, out=offsets[1:])
+    if offsets[-1] > np.iinfo(np.int32).max:
+        raise OverflowError("Document batch exceeds the Arrow list offset range.")
+    offsets = offsets.astype(np.int32)
+    values = np.empty(offsets[-1], dtype=np.int32)
+    if len(native_rows):
+        starts = offsets[native_rows]
+        values[starts + native_lengths] = eos_id
+        direct.scatter(native_offsets, native_ids, starts, values.view(np.uint32))
+    if stock_tokens is not None:
+        for start, left, right in zip(offsets[stock_rows], stock_offsets[:-1], stock_offsets[1:], strict=True):
+            values[start : start + right - left] = stock_ids[left:right]
+    return pa.table(
+        {
+            "input_ids": pa.ListArray.from_arrays(offsets, pa.array(values)),
+            "attention_mask": pa.ListArray.from_arrays(offsets, pa.array(np.ones(len(values), dtype=np.int8))),
+        }
+    )
+
+
 def encode_arrow_documents(
     group: pa.Array,
     encoder: QwenRawTextEncoder,
@@ -271,8 +332,20 @@ def encode_arrow_documents(
         needs_stock[list(stock_positions)] = True
     native_rows = np.flatnonzero(~needs_stock)
     stock_rows = np.flatnonzero(needs_stock)
-    lengths = np.empty(len(group), dtype=np.int32)
     direct = getattr(encoder, "arrow_encoder", None)
+    if capacity is None and direct is not None:
+        if len(native_rows):
+            selected = native_rows if len(stock_rows) else None
+            native_offsets, native_ids = _encode_direct_arrow(group, encoder, None, selected)
+        else:
+            native_offsets = np.zeros(1, dtype=np.int64)
+            native_ids = np.empty(0, dtype=np.uint32)
+        stock = pc.filter(group, pa.array(needs_stock)).to_pylist() if len(stock_rows) else []
+        stock_tokens = _encode_bfd_documents(stock, encoder, eos_id, None) if stock else None
+        return _assemble_native_documents(
+            direct, len(group), eos_id, native_rows, native_offsets, native_ids, stock_rows, stock_tokens
+        )
+    lengths = np.empty(len(group), dtype=np.int32)
     if len(native_rows):
         if direct is not None:
             selected = native_rows if len(stock_rows) else None

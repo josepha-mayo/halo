@@ -71,6 +71,33 @@ except (NameError, AttributeError):
     _COPY_ROUTE = None
 
 
+try:
+    _ROUTE_SPANS = _LIBRARY.halo_route_qwen_spans
+    _ROUTE_SPANS.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+    )
+    _ROUTE_SPANS.restype = ctypes.c_int
+except (NameError, AttributeError):
+    _ROUTE_SPANS = None
+
+
+def span_routing_available() -> bool:
+    """Check the native routing ISA without reading document bytes."""
+    return _ROUTE is not None and _ROUTE_SPANS is not None and bool(_ROUTE_SPANS(None, 0, None, 0, _BLOCKED, None))
+
+
+def route_qwen_spans(source: np.ndarray, bounds: np.ndarray, route: np.ndarray) -> bool:
+    assert _ROUTE_SPANS is not None
+    return bool(
+        _ROUTE_SPANS(source.ctypes.data, len(source), bounds.ctypes.data, len(bounds), _BLOCKED, route.ctypes.data)
+    )
+
+
 def span_copy_available() -> bool:
     return _ROUTE is not None and _COPY_ROUTE is not None
 

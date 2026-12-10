@@ -58,6 +58,18 @@ int halo_route_qwen(const uint8_t *source, size_t length, const int64_t *offsets
     return 1;
 }
 
+int halo_route_qwen_spans(const uint8_t *source, size_t length, const int64_t *bounds,
+                          size_t rows, const uint8_t *blocked, uint8_t *out) {
+    if (!__builtin_cpu_supports("avx2")) return 0;
+    for (size_t row = 0; row < rows; row++) {
+        const int64_t left = bounds[2 * row];
+        const int64_t right = bounds[2 * row + 1];
+        if (left < 0 || right < left || (uint64_t)right > length) return 0;
+        out[row] = (uint8_t)route_span(source + left, (size_t)(right - left), blocked);
+    }
+    return 1;
+}
+
 int halo_copy_qwen_spans(const uint8_t *source, size_t source_size,
                            const int64_t *bounds, size_t rows,
                            uint8_t *destination, size_t capacity,
