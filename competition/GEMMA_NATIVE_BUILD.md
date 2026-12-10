@@ -14,4 +14,4 @@ CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_STRIP=symbols \
 cp target/release/libgigatoken_rs.so "$HALO_GEMMA_SOURCE/_halo_gigatoken.abi3.so"
 ```
 
-The official checkout uses the bundled extension. It builds the Gemma tokenizer from the public model files during preparation, and the Hugging Face path handles other tokenizer assets and dataset formats.
+The official checkout uses the bundled extension with SHA-256 `32c4f2a01bd5ccdb336b1cf52bd8ac24a760efc62b8e57c88cfff8133b2ebf09`. The scanner prefetches cache entries in groups of up to 64 units and then encodes in document order. It builds the Gemma tokenizer from the public model files during preparation, and the Hugging Face path handles other tokenizer assets and dataset formats.

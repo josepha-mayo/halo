@@ -1,0 +1,48 @@
+"""Gemma's prefetched cache probes preserve the Hugging Face token stream."""
+
+import pytest
+from tokenizers import AddedToken, Tokenizer
+from tokenizers.models import BPE
+from tokenizers.normalizers import Replace
+from tokenizers.pre_tokenizers import Split
+
+from halo.model_loading._gemma_native._halo_gigatoken import GemmaTokenizer
+
+pytestmark = pytest.mark.cpu
+
+
+@pytest.mark.parametrize(("cap", "eos"), [(None, None), (14, 1), (0, 1)])
+def test_batched_probes_preserve_collisions_and_literal_tokens(cap, eos):
+    pieces = ["<unk>", "<eos>", "<act>", "▁", "a", "b", ">", "<", "/", "é", "▁a", "ab", "▁ab", ">▁", ">▁<", ">▁</"]
+    pieces.extend(f"<0x{byte:02X}>" for byte in range(256))
+    tokenizer = Tokenizer(
+        BPE(
+            vocab={piece: index for index, piece in enumerate(pieces)},
+            merges=[("▁", "a"), ("a", "b"), ("▁a", "b"), (">", "▁"), (">▁", "<"), (">▁<", "/")],
+            byte_fallback=True,
+            fuse_unk=True,
+            unk_token="<unk>",
+        )
+    )
+    tokenizer.normalizer = Replace(" ", "▁")
+    tokenizer.pre_tokenizer = Split(" ", behavior="merged_with_previous")
+    tokenizer.add_special_tokens([AddedToken("<act>", normalized=False, special=True)])
+    native = GemmaTokenizer(tokenizer.to_str(pretty=True).encode()).copy_worker()
+    assert native.probe_batch_enabled()
+
+    # The two space-prefixed words hash to the same short-cache slot.
+    words = ("antinuuk", "rqbhrlvj")
+    rows = [
+        "a " + " ".join(words[index % 2] for index in range(count))
+        for count in (63, 64, 65, 129)
+    ]
+    rows += ["> </x é<act>ab ▁汉🙂\x00 " + rows[-1] + "<act>>▁</", " " * 48, "é"]
+    encoded = [row.encode() for row in rows]
+    bounds = [0]
+    for row in encoded:
+        bounds.append(bounds[-1] + len(row))
+    offsets, ids = native.encode_arrow(b"".join(encoded), bounds, cap, eos)
+
+    actual = [ids[start:end].tolist() for start, end in zip(offsets[:-1], offsets[1:], strict=True)]
+    expected = [encoding.ids[:cap] + ([] if eos is None else [eos]) for encoding in tokenizer.encode_batch(rows)]
+    assert actual == expected
