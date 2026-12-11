@@ -1,6 +1,6 @@
 # Gemma 4 native tokenization at 56.444×
 
-Team lead @josepha-mayo
+Team lead: @josepha-mayo
 
 White Circle Halo Competition · `opt-gemma` · tokenization
 

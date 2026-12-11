@@ -69,6 +69,6 @@ limitations: Verified on the pinned Gemma 4 tokenizer, official 100,000-document
 extra:
   model: "google/gemma-4-26B-A4B-it"
   reference_row: "gemma4-26b-a4b-tokenization-cpu16"
-  median_seconds_stock: 28.423
-  median_seconds_optimized: 0.504
-  exact_launches: 8
+  median_seconds_stock: "28.423"
+  median_seconds_optimized: "0.504"
+  exact_launches: "8"

@@ -1,6 +1,6 @@
 # Gemma 4 native tokenization
 
-Team lead @josepha-mayo
+Team lead: @josepha-mayo
 
 - Track `opt-gemma`
 - Category `tokenization`
