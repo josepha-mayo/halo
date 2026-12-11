@@ -65,23 +65,40 @@ impl GemmaTokenizer {
 #[pymethods]
 impl GemmaTokenizer {
     #[new]
-    fn new(py: Python<'_>, source: PyBackedBytes) -> PyResult<Self> {
+    #[pyo3(signature = (source, probe_batch=true, aligned_front=true))]
+    fn new(
+        py: Python<'_>,
+        source: PyBackedBytes,
+        probe_batch: bool,
+        aligned_front: bool,
+    ) -> PyResult<Self> {
         py.detach(|| {
             let model = gemma_loader::load_gemma(source.as_ref())
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
             let angle_tokens_only = model.added_tokens.iter().all(|token| token.content.starts_with('<'));
             Ok(Self {
                 model: Arc::new(model),
-                state: crate::bpe::sentencepiece::EncodeState::new(),
+                state: crate::bpe::sentencepiece::EncodeState::with_front_layout(probe_batch, aligned_front),
                 angle_tokens_only,
             })
         })
     }
 
+    fn probe_batch_enabled(&self) -> bool {
+        self.state.probe_batch_enabled()
+    }
+
+    fn aligned_front_enabled(&self) -> bool {
+        self.state.aligned_front_enabled()
+    }
+
     fn copy_worker(&self, py: Python<'_>) -> Self {
         py.detach(|| Self {
             model: Arc::clone(&self.model),
-            state: crate::bpe::sentencepiece::EncodeState::new(),
+            state: crate::bpe::sentencepiece::EncodeState::with_front_layout(
+                self.state.probe_batch_enabled(),
+                self.state.aligned_front_enabled(),
+            ),
             angle_tokens_only: self.angle_tokens_only,
         })
     }

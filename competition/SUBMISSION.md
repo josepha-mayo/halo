@@ -7,11 +7,11 @@ Team lead: @josepha-mayo
 - Reference row `gemma4-26b-a4b-tokenization-cpu16`
 - Public fork branch `opt-gemma-native`
 
-The official 100,000-document benchmark measured **36.645×** (28.753 s → 0.785 s) on RTX PRO 6000 with 16 pinned CPUs. The ordered and content digests matched across all eight launches.
+The official 100,000-document benchmark measured **43.493×** (28.887 s → 0.664 s) on RTX PRO 6000 with 16 pinned CPUs. The ordered and content digests matched across all eight launches.
 
-The loader prepares the pinned Gemma tokenizer while workers decode independent Parquet frames. The native SentencePiece BPE path caches exact pieces and writes the resulting token IDs into ordered Arrow columns, preserving the model’s normalization, added tokens and EOS.
+The native SentencePiece BPE encoder batches exact cache probes and stores each key with its token IDs on one cache line. Gemma hashes the mapped Parquet file during tokenizer startup and joins that work before returning ordered Arrow rows.
 
-Run `python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-tokenization-cpu16` from the clean checkout on the stock Halo image. [Paired rerun and exact digests](RERUN.md) · [Official result](../competition/evidence/gemma/result.json) · [Writeup](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/gemma.md)
+Run `python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-tokenization-cpu16` from the clean checkout on the stock Halo image. [Paired rerun and exact digests](RERUN.md) · [Official result](../competition/evidence/gemma-43/result.json) · [Writeup](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/gemma.md)
 
 ## Reused work and limits
 
