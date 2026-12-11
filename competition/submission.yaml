@@ -1,36 +1,35 @@
 schema: 1
 track: opt-gemma
 partner_tracks: []
-title: Align Gemma cache entries and overlap the Parquet fingerprint
-description: Fetch exact cache keys and token IDs together and compute the original Parquet fingerprint during
-  native tokenization.
+title: Compute exact Gemma word boundaries in blocks
+description: Derive eligible raw-space cuts in parallel before enqueueing the exact token cache probes.
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
   command: python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-tokenization-cpu16
   config: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml
   gpus: 1
   hardware: RTX 6000 PRO
-  minutes: 6.3
+  minutes: 5.0
 result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
-  baseline: 3583868.4
-  value: 155874464.4
+  baseline: 3603398.0
+  value: 157189067.5
   conditions: 'reference row gemma4-26b-a4b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml),
     CPU only, 16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up
     launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain
-    43.4934 (+4249.34%): the geometric mean of the speedups of the 1 points both sides fit, a point within
+    43.6225 (+4262.25%): the geometric mean of the speedups of the 1 points both sides fit, a point within
     noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests,
     cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head''s warm-up
-    launch: whole sample 45.3/16.6, 16.7. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 28.2/28.7. The head''s warm-up launch in the clock over its measured median: whole
-    sample 1.01. CPU seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.61/0.60
-    by process tree, 0.61/0.60 by cgroup.'
+    launch: whole sample 45.3/16.8, 16.9. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 28.1/28.5. The head''s warm-up launch in the clock over its measured median: whole
+    sample 1.03. CPU seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.61/0.59
+    by process tree, 0.61/0.59 by cgroup.'
   points:
   - label: whole sample
-    baseline: 3583868.4
-    value: 155874464.4
+    baseline: 3603398.0
+    value: 157189067.5
   seed: null
 optimization:
   category: tokenization
@@ -58,14 +57,13 @@ builds_on:
 - https://pypi.org/project/gigatoken/0.9.0/
 writeup: https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/gemma.md
 artifacts:
-- competition/evidence/gemma-43/result.json
-- competition/evidence/gemma-43/verification.json
-- competition/evidence/gemma-43/official-report.txt
+- competition/evidence/gemma-43-622/result.json
+- competition/evidence/gemma-43-622/verification.json
+- competition/evidence/gemma-43-622/official-report.txt
 agents:
 - name: Codex
   model: GPT-6
-notes: Both output digests matched on all eight launches. The aligned token cache and fingerprint overlap
-  passed the full 100k CPU A/B before the RTX comparison.
+notes: The 100k CPU proof and all eight official launches matched both exact output digests.
 limitations: Verified on the pinned Gemma 4 tokenizer, official 100,000-document sample and 16 CPUs on an
   RTX PRO 6000 host.
 extra:

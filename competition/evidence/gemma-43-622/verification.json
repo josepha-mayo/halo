@@ -1,0 +1,135 @@
+{
+  "screen": {
+    "times": {
+      "prior": [
+        0.705,
+        0.727
+      ],
+      "next": [
+        0.655,
+        0.685
+      ]
+    },
+    "score": false,
+    "ordered_digest": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+    "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab"
+  },
+  "preview_job": "6b1be3357e960a4a6338ca2c",
+  "official_result": {
+    "stock_s": 28.73,
+    "candidate_s": 0.659,
+    "repeats": 3,
+    "speedup": 43.62245463950025,
+    "samples_s": {
+      "base": [
+        28.712,
+        28.786,
+        28.73
+      ],
+      "head": [
+        0.682,
+        0.659,
+        0.658
+      ]
+    }
+  },
+  "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+  "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+  "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+  "rows": 100000,
+  "token_ids": 103527061,
+  "job": {
+    "id": "6b1be3ec1d2c2e31c0b6b1e8",
+    "stage": "COMPLETED",
+    "created_at": "2026-12-11T11:52:12.599Z",
+    "finished_at": "2026-12-11T11:57:15.194Z",
+    "flavor": "rtx-pro-6000",
+    "url": "https://huggingface.co/jobs/josephmayo/6b1be3ec1d2c2e31c0b6b1e8",
+    "observed_elapsed_s": 302.595,
+    "cost_upper_estimate_usd": 0.275
+  },
+  "stock_commit": "70cd62be9e925056afac9b8fa005bb72573079f8",
+  "measured_commit": "414c9f3761e84153355c7b4ad0d2701cc0d56671",
+  "launches": [
+    {
+      "name": "base-1",
+      "tree_commit": "70cd62be9e925056afac9b8fa005bb72573079f8",
+      "arm": "base",
+      "seconds": 28.712,
+      "cpu_seconds": 281.136,
+      "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+      "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "name": "base-2",
+      "tree_commit": "70cd62be9e925056afac9b8fa005bb72573079f8",
+      "arm": "base",
+      "seconds": 28.786,
+      "cpu_seconds": 279.955,
+      "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+      "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "name": "base-3",
+      "tree_commit": "70cd62be9e925056afac9b8fa005bb72573079f8",
+      "arm": "base",
+      "seconds": 28.73,
+      "cpu_seconds": 279.041,
+      "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+      "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "name": "warm-up-base",
+      "tree_commit": "70cd62be9e925056afac9b8fa005bb72573079f8",
+      "arm": "base",
+      "seconds": 28.513,
+      "cpu_seconds": 281.401,
+      "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+      "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "name": "head-1",
+      "tree_commit": "414c9f3761e84153355c7b4ad0d2701cc0d56671",
+      "arm": "head",
+      "seconds": 0.682,
+      "cpu_seconds": 6.241,
+      "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+      "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "name": "head-2",
+      "tree_commit": "414c9f3761e84153355c7b4ad0d2701cc0d56671",
+      "arm": "head",
+      "seconds": 0.659,
+      "cpu_seconds": 6.258,
+      "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+      "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "name": "head-3",
+      "tree_commit": "414c9f3761e84153355c7b4ad0d2701cc0d56671",
+      "arm": "head",
+      "seconds": 0.658,
+      "cpu_seconds": 6.228,
+      "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+      "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "name": "warm-up-head",
+      "tree_commit": "414c9f3761e84153355c7b4ad0d2701cc0d56671",
+      "arm": "head",
+      "seconds": 0.677,
+      "cpu_seconds": 6.284,
+      "ordered_sha256": "9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186",
+      "content_sha256": "dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    }
+  ]
+}

@@ -40,7 +40,77 @@
      m.add("SpecialTokenFound", py.get_type::<SpecialTokenFound>())?;
 --- a/src/bpe/sentencepiece.rs
 +++ b/src/bpe/sentencepiece.rs
-@@ -862,17 +862,185 @@
+@@ -552,6 +552,69 @@
+         self.cross_pieces
+             .iter()
+             .any(|(pre, post)| bytes[..mark_pos].ends_with(pre) && after.starts_with(post))
++    }
++
++    /// A raw block can classify the possible crossing predecessor with
++    /// one SIMD compare when the model has at most one such byte.
++    fn single_cross_predecessor(&self) -> Option<Option<u8>> {
++        let mut predecessor = None;
++        for (quarter, bits) in self.cross_prev.into_iter().enumerate() {
++            if bits == 0 {
++                continue;
++            }
++            if predecessor.is_some() || bits.count_ones() != 1 {
++                return None;
++            }
++            predecessor = Some((quarter * 64 + bits.trailing_zeros() as usize) as u8);
++        }
++        Some(predecessor)
++    }
++
++    /// Return the cuts in a full raw block with no possible literal ▁
++    /// start. Space runs are classified together. Only punctuation and a
++    /// possible crossing piece need to consult vocabulary data.
++    #[inline(always)]
++    fn raw_block_cuts(
++        &self,
++        bytes: &[u8],
++        block: usize,
++        spaces: u32,
++        mut punctuation: u32,
++        crossing: u32,
++        every_mark: bool,
++        skip_first: u32,
++        last_mark_end: &mut usize,
++    ) -> u32 {
++        let mut cuts = spaces & !skip_first;
++        if !every_mark {
++            let preceding_end = last_mark_end.wrapping_sub(block);
++            let continuation = if preceding_end < 32 { 1 << preceding_end } else { 0 };
++            cuts &= !((spaces << 1) | continuation);
++        }
++        if spaces != 0 {
++            *last_mark_end = block + (u32::BITS - spaces.leading_zeros()) as usize;
++        }
++
++        let mut suspect = cuts & crossing;
++        while suspect != 0 {
++            let bit = suspect.trailing_zeros();
++            suspect &= suspect - 1;
++            if self.piece_spans_boundary(bytes, block + bit as usize, 1) {
++                cuts &= !(1 << bit);
++            }
++        }
++        punctuation &= !skip_first;
++        while punctuation != 0 {
++            let bit = punctuation.trailing_zeros();
++            punctuation &= punctuation - 1;
++            let position = block + bit as usize;
++            let previous = bytes[position - 1];
++            let predecessor = if previous == b' ' { SP_MARK[2] } else { previous };
++            let safe = &self.split_safe[bytes[position] as usize];
++            let cut = (safe[(predecessor >> 6) as usize] >> (predecessor & 63)) & 1;
++            cuts |= (cut as u32) << bit;
++        }
++        cuts
+     }
+ 
+     /// Whether an oversized document can be split into fragments that encode
+@@ -862,17 +925,185 @@
      (h >> (64 - FRONT_BITS)) as usize
  }
  
@@ -233,19 +303,20 @@
      /// Cache for units of ≤ 15 key bytes (the overwhelming majority), keyed
      /// by the same packed `u128` scheme as the byte-level path.
      short: HashMap<u128, (u32, u32), FxBuildHasher>,
-@@ -882,19 +1050,33 @@
+@@ -882,19 +1113,39 @@
      symbols: Vec<TokenId>,
      /// Scratch for composing keys with a virtual leading space.
      key_buf: Vec<u8>,
 +    probe_batch: bool,
++    cut_masks: bool,
  }
  
  impl EncodeState {
      pub fn new() -> Self {
-+        Self::with_front_layout(false, false)
++        Self::with_front_layout(false, false, false)
 +    }
 +
-+    pub(crate) fn with_front_layout(probe_batch: bool, aligned_front: bool) -> Self {
++    pub(crate) fn with_front_layout(probe_batch: bool, aligned_front: bool, cut_masks: bool) -> Self {
 +        let probe_batch = probe_batch && cfg!(target_arch = "x86_64");
          EncodeState {
              arena: Vec::new(),
@@ -258,6 +329,7 @@
              key_buf: Vec::new(),
 -        }
 +            probe_batch,
++            cut_masks: probe_batch && cut_masks,
 +        }
 +    }
 +
@@ -267,10 +339,14 @@
 +
 +    pub(crate) fn aligned_front_enabled(&self) -> bool {
 +        !self.front.aligned.is_empty()
++    }
++
++    pub(crate) fn cut_masks_enabled(&self) -> bool {
++        self.cut_masks
      }
  
      /// Number of cached units (for diagnostics).
-@@ -1009,6 +1191,17 @@
+@@ -1009,6 +1260,17 @@
          f: &mut F,
      ) {
          self.encode_raw_from(state, input, SectionPos::First, f);
@@ -288,7 +364,7 @@
      }
  
      /// [`Self::encode_raw_cb`] with the position of the input's leading
-@@ -1176,10 +1369,33 @@
+@@ -1176,10 +1438,33 @@
          raw: bool,
          f: &mut F,
      ) {
@@ -326,7 +402,7 @@
          }
      }
  
-@@ -1187,7 +1403,7 @@
+@@ -1187,7 +1472,7 @@
      /// by bit, closing a unit at each qualifying mark. Candidates are dense
      /// in natural text (~1 per 5 bytes), so the block mask is kept in a
      /// register and the per-candidate hot path is a couple of bit ops.
@@ -335,7 +411,7 @@
          &self,
          state: &mut EncodeState,
          bytes: &[u8],
-@@ -1200,6 +1416,9 @@
+@@ -1200,8 +1485,17 @@
          let mut unit_start = 0usize;
          let mut last_mark_end = usize::MAX;
          let mut first_unit = true;
@@ -344,8 +420,58 @@
 +        let mut count = 0usize;
  
          let splats = self.split_bytes.map(u8x16::splat);
++        let cut_mode = if RAW && BATCHED && state.cut_masks_enabled() {
++            self.single_cross_predecessor()
++        } else {
++            None
++        };
++        let cross_splat = cut_mode.flatten().map(u8x16::splat);
  
-@@ -1251,12 +1470,9 @@
+         let mut block = 0usize;
+         while block < bytes.len() {
+@@ -1211,6 +1505,41 @@
+                 let hi = u8x16::from_slice(&bytes[block + 16..]);
+                 let mut m_lo = lo.simd_eq(u8x16::splat(0xE2));
+                 let mut m_hi = hi.simd_eq(u8x16::splat(0xE2));
++                if let Some(cross_previous) = cut_mode
++                    && !(m_lo | m_hi).any()
++                {
++                    let space = u8x16::splat(b' ');
++                    let spaces = (lo.simd_eq(space).to_bitmask() as u32)
++                        | ((hi.simd_eq(space).to_bitmask() as u32) << 16);
++                    for splat in splats {
++                        m_lo |= lo.simd_eq(splat);
++                        m_hi |= hi.simd_eq(splat);
++                    }
++                    let punctuation = (m_lo.to_bitmask() as u32) | ((m_hi.to_bitmask() as u32) << 16);
++                    let crossing = if let (Some(splat), Some(previous)) = (cross_splat, cross_previous) {
++                        let previous_bytes = (lo.simd_eq(splat).to_bitmask() as u32)
++                            | ((hi.simd_eq(splat).to_bitmask() as u32) << 16);
++                        (previous_bytes << 1) | u32::from(block != 0 && bytes[block - 1] == previous)
++                    } else {
++                        0
++                    };
++                    let mut cuts = self.raw_block_cuts(
++                        bytes, block, spaces, punctuation, crossing, every_mark,
++                        u32::from(unit_start == block), &mut last_mark_end,
++                    );
++                    while cuts != 0 {
++                        let mark_pos = block + cuts.trailing_zeros() as usize;
++                        cuts &= cuts - 1;
++                        self.queue_or_encode::<RAW, BATCHED, ALIGNED, F>(
++                            state, bytes, unit_start, mark_pos, tail_limit,
++                            virtual_prefix && first_unit, &mut batch, &mut count, f,
++                        );
++                        first_unit = false;
++                        unit_start = mark_pos;
++                    }
++                    block += 32;
++                    continue;
++                }
+                 if RAW {
+                     m_lo |= lo.simd_eq(u8x16::splat(b' '));
+                     m_hi |= hi.simd_eq(u8x16::splat(b' '));
+@@ -1251,12 +1580,9 @@
                          && mark_pos != unit_start
                          && !self.piece_spans_boundary(bytes, mark_pos, width)
                      {
@@ -361,7 +487,7 @@
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1272,12 +1488,9 @@
+@@ -1272,12 +1598,9 @@
                      }
                      let safe = &self.split_safe[byte as usize];
                      if safe[(prev >> 6) as usize] & (1 << (prev & 63)) != 0 {
@@ -377,7 +503,7 @@
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1289,12 +1502,99 @@
+@@ -1289,12 +1612,99 @@
          // `unit_start` only ever advances to a mark position < len, so a
          // non-empty chunk always has a final unit.
          if unit_start < bytes.len() {
@@ -483,7 +609,7 @@
              );
          }
      }
-@@ -1304,7 +1604,7 @@
+@@ -1304,7 +1714,7 @@
      /// byte-equal keys always encode identically), with a `b' '` prefix for
      /// the virtual leading space.
      #[inline]
@@ -492,7 +618,7 @@
          &self,
          state: &mut EncodeState,
          unit: &[u8],
-@@ -1324,32 +1624,44 @@
+@@ -1324,32 +1734,44 @@
          let mut front_idx = 0;
          if let Some(key) = packed {
              front_idx = front_index(key);
@@ -553,7 +679,7 @@
              return;
          }
  
-@@ -1370,8 +1682,9 @@
+@@ -1370,8 +1792,9 @@
          match packed {
              Some(key) => {
                  state.short.insert(key, (offset, len));
