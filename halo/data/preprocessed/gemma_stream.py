@@ -4,7 +4,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from heapq import heappop, heappush
-from threading import Condition, local
+from threading import Condition
 
 import numpy as np
 import pyarrow as pa
@@ -63,6 +63,7 @@ def _decode_and_encode_frames(frames, workers, decode, encode, prepared):
     def run():
         nonlocal startup_reserved, exhausted
         model = None
+        native = None
         try:
             while True:
                 with condition:
@@ -102,10 +103,15 @@ def _decode_and_encode_frames(frames, workers, decode, encode, prepared):
                         if model is None:
                             raise _UnsupportedGemmaAsset
 
-                results[ordinal] = encode(decoded, model)
+                if native is None:
+                    native = model.copy_worker()
+                results[ordinal] = encode(decoded, native)
         except BaseException:
             stop()
             raise
+        finally:
+            if native is not None:
+                native.release_worker()
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         try:
@@ -154,7 +160,6 @@ def tokenize_gemma_parquet(
             nullable=nullable,
             dictionary=dictionary,
         )
-        state = local()
         worker_count = min(workers, len(frames))
 
         def is_plain(frame):
@@ -189,11 +194,8 @@ def tokenize_gemma_parquet(
                 return plain, None
             return None, decode(frame)
 
-        def encode(decoded, model):
+        def encode(decoded, native):
             plain, text = decoded
-            native = getattr(state, "encoder", None)
-            if native is None:
-                native = state.encoder = model.copy_worker()
             if plain is not None:
                 offsets, ids = native.encode_plain(plain, cap, eos_id)
             else:

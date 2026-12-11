@@ -1,28 +1,30 @@
-# Gemma 4 native tokenization at 44.646×
+# Gemma 4 native tokenization at 56.444×
 
-Team lead: @josepha-mayo
+Team lead @josepha-mayo
 
 White Circle Halo Competition · `opt-gemma` · tokenization
 
-The native SentencePiece BPE encoder batches exact cache probes and stores each key with its token IDs on one cache line. Gemma hashes the mapped Parquet file during tokenizer startup and joins that work before returning ordered Arrow rows. The scanner now finds eligible raw-space boundaries a block at a time before queuing the exact probes. Markers and other boundary cases use the original checks. For short ASCII cache misses, one pass initializes the byte symbols and looks up the first adjacent ranks in a compact table derived from the pinned tokenizer. The encoder uses the same ranked lookup for newly adjacent symbols and retains the existing path for other spans.
+Halo derives Unicode symbols and safe split points from the pinned tokenizer during each run. Workers parse separate sections of the merge list, then reassemble the edges in source order. For spans of up to 32 symbols, a bit set tracks eligible pairs. Each merge updates only its two neighbors. The original ranked map handles larger spans. Short keys move to a second cache only on displacement. Workers compare long keys byte for byte and release their buffers concurrently before the pool returns.
 
 ## Results
 
-The stock median was **28.390 s** and the optimized median was **0.636 s**, or **44.646×**. All eight launches matched **100,000 rows** and **103,527,061 token IDs**. The CPU-only job used an RTX PRO 6000 Blackwell host with 16 CPUs pinned, one discarded warm-up per arm and three interleaved measured launches per arm. Tokenization time includes loading the tokenizer and input.
+The stock median was **28.423 s** and the optimized median was **0.504 s**, or **56.444×**. All eight launches matched **100,000 rows** and **103,527,061 token IDs**. The CPU-only job used an RTX PRO 6000 Blackwell host with 16 CPUs pinned, one discarded warm-up per arm and three interleaved measured launches per arm. Tokenization time includes loading the tokenizer and input.
 
 | Revision | Scored tokenization times |
 | --- | --- |
-| Stock Halo | 28.743 s, 28.390 s, 28.324 s |
-| Optimized | 0.636 s, 0.654 s, 0.623 s |
+| Stock Halo | 28.349 s, 28.423 s, 28.430 s |
+| Optimized | 0.509 s, 0.504 s, 0.503 s |
 
 - Input Parquet SHA-256 `6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf`
 - Ordered batch SHA-256 `9613f0d65be5d64ac055383c7ca1835c0b10276be383f923fa81969317d94186`
 - Full token content SHA-256 `dae5e4493a27859e2b32382bb5dc99205eb24b3ef391b0a552054c3283387cab`
 
-[Official report](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/reference/gemma-44-646/official-report.txt) · [Per-launch verification](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/reference/gemma-44-646/verification.json) · [Hugging Face benchmark job](https://huggingface.co/jobs/josephmayo/6b1c3f1283f78225c49d8ef0)
+[Official report](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/reference/gemma-56-444/official-report.txt) · [Per-launch verification](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/reference/gemma-56-444/verification.json) · [Hugging Face benchmark job](https://huggingface.co/jobs/josephmayo/6b1c6199cc12545d6562bed5)
 
 
 This measures the raw-text tokenization path for one pinned Gemma tokenizer revision and one locked sample. It measures CPU work before packing or training.
+
+The kit calculates the speedup from throughput before rounding wall times. [Machine-readable result](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/reference/gemma-56-444/result.json)
 
 ## Rerun with stock Halo
 
@@ -31,7 +33,7 @@ Use the public `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` image with 16 a
 ```bash
 git clone --single-branch --branch opt-gemma-native https://github.com/josepha-mayo/halo.git halo-checkout
 cd halo-checkout
-git checkout --detach 214f566169aaa6fd71881710905dfe0a3eb4c007
+git checkout --detach f05b3e44bc21094b9185ef209278833e56aa7772
 export PYTHONPATH="$PWD" HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 scratch=$(mktemp -d /tmp/halo-rerun.XXXXXXXX)
 export HF_HOME="$scratch/hf"

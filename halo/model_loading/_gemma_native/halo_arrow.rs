@@ -107,6 +107,12 @@ impl GemmaTokenizer {
         self.state.ascii_ranked.is_some()
     }
 
+    // Release large worker allocations outside the GIL. This is synchronous
+    // and the pool joins every worker before returning the Arrow tables.
+    fn release_worker(&mut self, py: Python<'_>) {
+        py.detach(|| self.state.release_buffers());
+    }
+
     fn copy_worker(&self, py: Python<'_>) -> Self {
         py.detach(|| {
             let mut state = EncodeState::with_front_layout(

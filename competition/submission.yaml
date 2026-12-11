@@ -1,35 +1,35 @@
 schema: 1
 track: opt-gemma
 partner_tracks: []
-title: Fuse initial rank lookup for short ASCII Gemma spans
-description: Initialize short ASCII SentencePiece BPE symbols and first adjacent merge ranks together while
-  preserving exact merge order and output.
+title: Compile Gemma merge ranks in parallel and reduce worker cache duplication
+description: Build a Unicode symbol index and ordered merge graph from the model asset, then encode independent
+  Parquet frames with per-worker caches.
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
   command: python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-tokenization-cpu16
   config: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml
   gpus: 1
   hardware: RTX 6000 PRO
-  minutes: 6.5
+  minutes: 6.574
 result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
-  baseline: 3646611.1
-  value: 162807432.0
+  baseline: 3642380.9
+  value: 205591202.0
   conditions: 'reference row gemma4-26b-a4b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU
     only, 16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch
-    per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 44.6462 (+4364.62%):
+    per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 56.4442 (+5544.42%):
     the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0
     (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch.
-    Seconds from launch to exit, the median base/head and the head''s warm-up launch: whole sample 45.1/16.7,
-    16.8. Seconds the head''s median saves in the clock and from launch to exit: whole sample 27.8/28.4. The
-    head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU seconds in the clock
-    per pinned CPU and second, the median base/head: whole sample 0.61/0.58 by process tree, 0.61/0.58 by cgroup.'
+    Seconds from launch to exit, the median base/head and the head''s warm-up launch: whole sample 44.8/16.3,
+    16.9. Seconds the head''s median saves in the clock and from launch to exit: whole sample 27.9/28.5. The
+    head''s warm-up launch in the clock over its measured median: whole sample 1.02. CPU seconds in the clock
+    per pinned CPU and second, the median base/head: whole sample 0.61/0.66 by process tree, 0.61/0.66 by cgroup.'
   points:
   - label: whole sample
-    baseline: 3646611.1
-    value: 162807432.0
+    baseline: 3642380.9
+    value: 205591202.0
   seed: null
 optimization:
   category: tokenization
@@ -57,9 +57,9 @@ builds_on:
 - https://pypi.org/project/gigatoken/0.9.0/
 writeup: https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/gemma.md
 artifacts:
-- competition/evidence/gemma-44-646/result.json
-- competition/evidence/gemma-44-646/verification.json
-- competition/evidence/gemma-44-646/official-report.txt
+- competition/evidence/gemma-56-444/result.json
+- competition/evidence/gemma-56-444/verification.json
+- competition/evidence/gemma-56-444/official-report.txt
 agents:
 - name: Codex
   model: GPT-6
@@ -69,3 +69,6 @@ limitations: Verified on the pinned Gemma 4 tokenizer, official 100,000-document
 extra:
   model: "google/gemma-4-26B-A4B-it"
   reference_row: "gemma4-26b-a4b-tokenization-cpu16"
+  median_seconds_stock: 28.423
+  median_seconds_optimized: 0.504
+  exact_launches: 8
