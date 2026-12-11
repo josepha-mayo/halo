@@ -22,7 +22,7 @@
 +++ b/src/lib.rs
 @@ -1,5 +1,7 @@
  #![feature(portable_simd)]
-
+ 
 +mod halo_arrow;
 +mod halo_parquet_plain;
  pub(crate) mod batch;
@@ -31,7 +31,7 @@
 @@ -529,6 +531,9 @@
  // Module registration
  // ---------------------------------------------------------------------------
-
+ 
 +// Halo uses the separate native Arrow module. Omit the upstream Python
 +// entry point so unused tokenizers and file sources can be dead-stripped.
 +#[cfg(any())]
@@ -40,10 +40,253 @@
      m.add("SpecialTokenFound", py.get_type::<SpecialTokenFound>())?;
 --- a/src/bpe/sentencepiece.rs
 +++ b/src/bpe/sentencepiece.rs
-@@ -554,6 +554,69 @@
+@@ -227,12 +227,121 @@
+     pub rstrip: bool,
+ }
+ 
++/// Scanner safety derived from the full set of token spellings.
++pub(crate) struct ScannerVocabulary {
++    cross_pieces: Vec<(Box<[u8]>, Box<[u8]>)>,
++    cross_prev: [u64; 4],
++    word_split: WordSplit,
++    split_bytes: [u8; NUM_SPLIT_BYTES],
++    split_safe: Vec<[u64; 4]>,
++}
++
++impl ScannerVocabulary {
++    pub(crate) fn build<'a>(
++        pieces: impl Iterator<Item = &'a [u8]> + Clone,
++        every_mark: bool,
++    ) -> Self {
++        let mut cross_pieces = Vec::new();
++        let mut cross_prev = [0u64; 4];
++        let word_split = if every_mark {
++            WordSplit::EveryMark
++        } else if let Some(cross) = Self::unit_crossing_pieces(pieces.clone()) {
++            for (pre, _) in &cross {
++                let b = *pre.last().expect("interior ▁ always has a predecessor");
++                cross_prev[(b >> 6) as usize] |= 1 << (b & 63);
++            }
++            cross_pieces = cross;
++            WordSplit::SpaceRuns
++        } else {
++            WordSplit::None
++        };
++
++        let mut split_bytes = [0; NUM_SPLIT_BYTES];
++        let mut split_safe = vec![[0u64; 4]; 256];
++        if word_split != WordSplit::None {
++            // A split before punctuation is legal only if no vocabulary
++            // piece contains the actual predecessor/punctuation adjacency.
++            let mut adjacent = vec![[0u64; 4]; 256];
++            for piece in pieces {
++                for pair in piece.windows(2) {
++                    adjacent[pair[0] as usize][(pair[1] >> 6) as usize] |= 1 << (pair[1] & 63);
++                }
++            }
++            for (slot, &b) in [b'.', b',', b'"', b')', b';', b':', b'!', b'?']
++                .iter()
++                .enumerate()
++            {
++                let mut safe = [u64::MAX; 4];
++                for x in 0..256usize {
++                    if adjacent[x][(b >> 6) as usize] & (1 << (b & 63)) != 0 {
++                        safe[x >> 6] &= !(1 << (x & 63));
++                    }
++                }
++                if safe != [0u64; 4] {
++                    split_bytes[slot] = b;
++                    split_safe[b as usize] = safe;
++                }
++            }
++        }
++        Self { cross_pieces, cross_prev, word_split, split_bytes, split_safe }
++    }
++
++    /// The vocab pieces that can cross a `▁▁▁word`-shaped unit boundary — a
++    /// unit starts at each ▁ following a non-▁ char, so a piece crosses
++    /// exactly when it contains such an interior ▁ — decomposed as
++    /// `(pre, post)` around that ▁. `Some(vec![])` means units are
++    /// unconditionally safe (per-unit BPE equals global BPE); a non-empty
++    /// list means safe with the scanner's occurrence guard; `None` means a
++    /// crossing piece is too complex for the guard's byte-compare (a ▁ or a
++    /// raw space inside `pre`/`post`, whose raw-mode text form varies) or
++    /// there are too many, so whole-chunk merging must stay.
++    fn unit_crossing_pieces<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> Option<Vec<(Box<[u8]>, Box<[u8]>)>> {
++        // Beyond this the per-boundary guard stops being "a handful of
++        // memcmps on a rare prev byte" and whole-chunk merging is safer.
++        const MAX_CROSS_PIECES: usize = 32;
++        let mut out: Vec<(Box<[u8]>, Box<[u8]>)> = Vec::new();
++        for piece in pieces {
++            let Ok(s) = std::str::from_utf8(piece) else {
++                // Byte-fallback pieces are single bytes; they can't hold a ▁.
++                continue;
++            };
++            let mut prev_is_mark = true; // leading ▁s are fine
++            for (pos, c) in s.char_indices() {
++                if c == SENTENCEPIECE_SPACE {
++                    if !prev_is_mark {
++                        // Interior ▁: the piece spans from `pre`'s unit into
++                        // the one starting at this mark.
++                        let (pre, rest) = s.split_at(pos);
++                        let post = &rest[SP_MARK.len()..];
++                        if pre.contains(SENTENCEPIECE_SPACE)
++                            || post.contains(SENTENCEPIECE_SPACE)
++                            || pre.contains(' ')
++                            || post.contains(' ')
++                            || out.len() == MAX_CROSS_PIECES
++                        {
++                            return None;
++                        }
++                        out.push((pre.as_bytes().into(), post.as_bytes().into()));
++                    }
++                    prev_is_mark = true;
++                } else {
++                    prev_is_mark = false;
++                }
++            }
++        }
++        Some(out)
++    }
++
++}
++
+ /// A tokenizer that mirrors SentencePiece BPE with `byte_fallback`.
+ ///
+ /// This struct holds the immutable model data (vocab, merges, added tokens,
+ /// normalizer configuration). For encoding, create an [`Encoder`] which
+ /// processes text through the normalize → character init → BPE merge pipeline.
+ pub struct SentencePieceBPE {
++    /// Present only for the encode-only Arrow adapter. Zero is absent.
++    pub(crate) scalar_ids: Vec<u32>,
+     /// Merges with explicit rank, keyed by [`crate::bpe::ranked_merge_key`]:
+     /// `key(a, b) → (merged, rank)`.
+     pub(crate) merges: HashMap<u64, (TokenId, u32), FxBuildHasher>,
+@@ -411,6 +520,12 @@
+     /// `raw_prepend`, `space_init`) from the assembled model. Must be called
+     /// once by the loader after all other fields are final.
+     pub(crate) fn finalize_speed_paths(&mut self) {
++        let every_mark = self.metaspace.as_ref().is_some_and(|ms| ms.split);
++        let scanner = ScannerVocabulary::build(self.vocab.iter().map(AsRef::as_ref), every_mark);
++        self.install_scanner_vocabulary(scanner);
++    }
++
++    pub(crate) fn install_scanner_vocabulary(&mut self, scanner: ScannerVocabulary) {
+         self.space_init = match self.vocab_inv.get(SP_MARK.as_slice()) {
+             Some(&id) => vec![id],
+             None => SP_MARK
+@@ -440,102 +555,12 @@
+                 .expect("added-token automaton")
+         });
+ 
+-        self.cross_pieces = Vec::new();
+-        self.cross_prev = [0u64; 4];
+-        self.word_split = if self.metaspace.as_ref().is_some_and(|ms| ms.split) {
+-            WordSplit::EveryMark
+-        } else if let Some(cross) = self.unit_crossing_pieces() {
+-            for (pre, _) in &cross {
+-                let b = *pre.last().expect("interior ▁ always has a predecessor");
+-                self.cross_prev[(b >> 6) as usize] |= 1 << (b & 63);
+-            }
+-            self.cross_pieces = cross;
+-            WordSplit::SpaceRuns
+-        } else {
+-            WordSplit::None
+-        };
+-
++        self.cross_pieces = scanner.cross_pieces;
++        self.cross_prev = scanner.cross_prev;
++        self.word_split = scanner.word_split;
++        self.split_bytes = scanner.split_bytes;
++        self.split_safe = scanner.split_safe;
+         self.raw_prepend = self.compute_raw_prepend();
+-
+-        // Interior byte adjacency across all vocab pieces: splitting a unit
+-        // between bytes (x, y) is safe exactly when no piece contains x
+-        // immediately before y (a merge's result is always a vocab piece, so
+-        // no merge can then span the boundary; initial symbols are single
+-        // chars and cannot either).
+-        self.split_safe = vec![[0u64; 4]; 256];
+-        if self.word_split != WordSplit::None {
+-            let mut adjacent = vec![[0u64; 4]; 256]; // adjacent[x] bitset over y
+-            for piece in &self.vocab {
+-                for pair in piece.windows(2) {
+-                    adjacent[pair[0] as usize][(pair[1] >> 6) as usize] |= 1 << (pair[1] & 63);
+-                }
+-            }
+-            // The most frequent English punctuation, best value per SIMD
+-            // compare in the scanner.
+-            for (slot, &b) in [b'.', b',', b'"', b')', b';', b':', b'!', b'?']
+-                .iter()
+-                .enumerate()
+-            {
+-                let mut safe = [u64::MAX; 4];
+-                for x in 0..256usize {
+-                    if adjacent[x][(b >> 6) as usize] & (1 << (b & 63)) != 0 {
+-                        safe[x >> 6] &= !(1 << (x & 63));
+-                    }
+-                }
+-                // Only worth a compare if splitting is ever allowed. A byte
+-                // whose split is never safe keeps slot 0 (never matches).
+-                if safe != [0u64; 4] {
+-                    self.split_bytes[slot] = b;
+-                    self.split_safe[b as usize] = safe;
+-                }
+-            }
+-        }
+-    }
+-
+-    /// The vocab pieces that can cross a `▁▁▁word`-shaped unit boundary — a
+-    /// unit starts at each ▁ following a non-▁ char, so a piece crosses
+-    /// exactly when it contains such an interior ▁ — decomposed as
+-    /// `(pre, post)` around that ▁. `Some(vec![])` means units are
+-    /// unconditionally safe (per-unit BPE equals global BPE); a non-empty
+-    /// list means safe with the scanner's occurrence guard; `None` means a
+-    /// crossing piece is too complex for the guard's byte-compare (a ▁ or a
+-    /// raw space inside `pre`/`post`, whose raw-mode text form varies) or
+-    /// there are too many, so whole-chunk merging must stay.
+-    fn unit_crossing_pieces(&self) -> Option<Vec<(Box<[u8]>, Box<[u8]>)>> {
+-        // Beyond this the per-boundary guard stops being "a handful of
+-        // memcmps on a rare prev byte" and whole-chunk merging is safer.
+-        const MAX_CROSS_PIECES: usize = 32;
+-        let mut out: Vec<(Box<[u8]>, Box<[u8]>)> = Vec::new();
+-        for piece in &self.vocab {
+-            let Ok(s) = std::str::from_utf8(piece) else {
+-                // Byte-fallback pieces are single bytes; they can't hold a ▁.
+-                continue;
+-            };
+-            let mut prev_is_mark = true; // leading ▁s are fine
+-            for (pos, c) in s.char_indices() {
+-                if c == SENTENCEPIECE_SPACE {
+-                    if !prev_is_mark {
+-                        // Interior ▁: the piece spans from `pre`'s unit into
+-                        // the one starting at this mark.
+-                        let (pre, rest) = s.split_at(pos);
+-                        let post = &rest[SP_MARK.len()..];
+-                        if pre.contains(SENTENCEPIECE_SPACE)
+-                            || post.contains(SENTENCEPIECE_SPACE)
+-                            || pre.contains(' ')
+-                            || post.contains(' ')
+-                            || out.len() == MAX_CROSS_PIECES
+-                        {
+-                            return None;
+-                        }
+-                        out.push((pre.as_bytes().into(), post.as_bytes().into()));
+-                    }
+-                    prev_is_mark = true;
+-                } else {
+-                    prev_is_mark = false;
+-                }
+-            }
+-        }
+-        Some(out)
+     }
+ 
+     /// Does some crossing vocab piece occur spanning the candidate unit
+@@ -554,6 +579,69 @@
              .any(|(pre, post)| bytes[..mark_pos].ends_with(pre) && after.starts_with(post))
      }
-
+ 
 +    /// A raw block can classify the possible crossing predecessor with
 +    /// one SIMD compare when the model has at most one such byte.
 +    fn single_cross_predecessor(&self) -> Option<Option<u8>> {
@@ -110,10 +353,10 @@
      /// Whether an oversized document can be split into fragments that encode
      /// independently with token-identical output (see
      /// [`Self::safe_fragment_ranges`]). Requires the raw fast path: its
-@@ -862,17 +925,281 @@
+@@ -862,44 +950,360 @@
      (h >> (64 - FRONT_BITS)) as usize
  }
-
+ 
 +// This small table replaces two variable-width mask calculations.
 +const SCANNER_KEY_MASKS: [u128; 16] = {
 +    let mut masks = [0; 16];
@@ -398,8 +641,14 @@
 +    front: FrontCache,
      /// Cache for units of ≤ 15 key bytes (the overwhelming majority), keyed
      /// by the same packed `u128` scheme as the byte-level path.
-     short: HashMap<u128, (u32, u32), FxBuildHasher>,
-@@ -882,21 +1209,43 @@
+-    short: HashMap<u128, (u32, u32), FxBuildHasher>,
++    short: HashMap<u128, FrontValue, FxBuildHasher>,
++    occupied: usize,
+     /// Fallback cache for longer units.
+-    long: HashMap<Box<[u8]>, (u32, u32), FxBuildHasher>,
++    long: HashMap<u64, (usize, usize, FrontValue), FxBuildHasher>,
++    long_bytes: Vec<u8>,
+     /// Scratch for the merge loop.
      symbols: Vec<TokenId>,
      /// Scratch for composing keys with a virtual leading space.
      key_buf: Vec<u8>,
@@ -407,7 +656,7 @@
 +    cut_masks: bool,
 +    pub(crate) ascii_ranked: Option<Arc<AsciiRanked>>,
  }
-
+ 
  impl EncodeState {
      pub fn new() -> Self {
 +        Self::with_front_layout(false, false, false)
@@ -421,7 +670,9 @@
 -            front_vals: vec![(0u32, 0u32); 1 << FRONT_BITS],
 +            front: FrontCache::new(probe_batch && aligned_front),
              short: HashMap::with_hasher(FxBuildHasher),
++            occupied: 0,
              long: HashMap::with_hasher(FxBuildHasher),
++            long_bytes: Vec::new(),
              symbols: Vec::new(),
              key_buf: Vec::new(),
 +            probe_batch,
@@ -429,7 +680,16 @@
 +            ascii_ranked: None,
          }
      }
-
+ 
++    pub(crate) fn release_buffers(&mut self) {
++        self.arena = Vec::new();
++        self.short = HashMap::with_hasher(FxBuildHasher);
++        self.long = HashMap::with_hasher(FxBuildHasher);
++        self.long_bytes = Vec::new();
++        self.occupied = 0;
++        self.front = FrontCache::new(self.probe_batch && self.aligned_front_enabled());
++    }
++
 +    pub(crate) fn probe_batch_enabled(&self) -> bool {
 +        self.probe_batch
 +    }
@@ -444,11 +704,32 @@
 +
      /// Number of cached units (for diagnostics).
      pub fn cache_size(&self) -> usize {
-         self.short.len() + self.long.len()
-@@ -1011,6 +1360,17 @@
+-        self.short.len() + self.long.len()
++        self.occupied + self.short.len() + self.long.len()
++    }
++
++    // An entry lives in exactly one tier. Only displacements pay for a
++    // hash insertion. Full keys are checked in both tiers.
++    fn admit<const ALIGNED: bool>(&mut self, index: usize, key: u128, value: FrontValue) {
++        let (prev, prior) = if ALIGNED {
++            let old = &self.front.aligned[index];
++            (old.key, old.value)
++        } else {
++            (self.front.keys[index], self.front.vals[index])
++        };
++        if prev != 0 {
++            self.short.insert(prev, prior);
++        } else {
++            self.occupied += 1;
++        }
++        self.front.set::<ALIGNED>(index, key, value);
+     }
+ }
+ 
+@@ -1011,6 +1415,17 @@
          self.encode_raw_from(state, input, SectionPos::First, f);
      }
-
+ 
 +    /// Skip literal-token matching only when the caller has ruled out
 +    /// every raw added-token spelling. Normalized matches still run.
 +    pub(crate) fn encode_without_literal_tokens<F: FnMut(&[TokenId])>(
@@ -463,7 +744,7 @@
      /// [`Self::encode_raw_cb`] with the position of the input's leading
      /// section given explicitly: `First` for a whole document,
      /// `Continuation` for a non-first fragment of one (see
-@@ -1176,10 +1536,33 @@
+@@ -1176,10 +1591,33 @@
          raw: bool,
          f: &mut F,
      ) {
@@ -500,8 +781,8 @@
 +            }
          }
      }
-
-@@ -1187,7 +1570,7 @@
+ 
+@@ -1187,7 +1625,7 @@
      /// by bit, closing a unit at each qualifying mark. Candidates are dense
      /// in natural text (~1 per 5 bytes), so the block mask is kept in a
      /// register and the per-candidate hot path is a couple of bit ops.
@@ -510,14 +791,14 @@
          &self,
          state: &mut EncodeState,
          bytes: &[u8],
-@@ -1200,8 +1583,17 @@
+@@ -1200,8 +1638,17 @@
          let mut unit_start = 0usize;
          let mut last_mark_end = usize::MAX;
          let mut first_unit = true;
 +        let tail_limit = bytes.len().saturating_sub(15);
 +        let mut batch: ProbeBatch = [std::mem::MaybeUninit::uninit(); PROBES_PER_BATCH];
 +        let mut count = 0usize;
-
+ 
          let splats = self.split_bytes.map(u8x16::splat);
 +        let cut_mode = if RAW && BATCHED && state.cut_masks_enabled() {
 +            self.single_cross_predecessor()
@@ -525,10 +806,10 @@
 +            None
 +        };
 +        let cross_splat = cut_mode.flatten().map(u8x16::splat);
-
+ 
          let mut block = 0usize;
          while block < bytes.len() {
-@@ -1211,6 +1603,41 @@
+@@ -1211,6 +1658,41 @@
                  let hi = u8x16::from_slice(&bytes[block + 16..]);
                  let mut m_lo = lo.simd_eq(u8x16::splat(0xE2));
                  let mut m_hi = hi.simd_eq(u8x16::splat(0xE2));
@@ -570,7 +851,7 @@
                  if RAW {
                      m_lo |= lo.simd_eq(u8x16::splat(b' '));
                      m_hi |= hi.simd_eq(u8x16::splat(b' '));
-@@ -1251,12 +1678,9 @@
+@@ -1251,12 +1733,9 @@
                          && mark_pos != unit_start
                          && !self.piece_spans_boundary(bytes, mark_pos, width)
                      {
@@ -586,7 +867,7 @@
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1272,12 +1696,9 @@
+@@ -1272,12 +1751,9 @@
                      }
                      let safe = &self.split_safe[byte as usize];
                      if safe[(prev >> 6) as usize] & (1 << (prev & 63)) != 0 {
@@ -602,7 +883,7 @@
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1289,12 +1710,99 @@
+@@ -1289,12 +1765,99 @@
          // `unit_start` only ever advances to a mark position < len, so a
          // non-empty chunk always has a final unit.
          if unit_start < bytes.len() {
@@ -708,7 +989,7 @@
              );
          }
      }
-@@ -1304,7 +1812,7 @@
+@@ -1304,7 +1867,7 @@
      /// byte-equal keys always encode identically), with a `b' '` prefix for
      /// the virtual leading space.
      #[inline]
@@ -717,7 +998,7 @@
          &self,
          state: &mut EncodeState,
          unit: &[u8],
-@@ -1324,45 +1832,60 @@
+@@ -1324,62 +1887,75 @@
          let mut front_idx = 0;
          if let Some(key) = packed {
              front_idx = front_index(key);
@@ -736,6 +1017,15 @@
                  return;
              }
          }
+-        let cached = match packed {
+-            Some(key) => state.short.get(&key).copied(),
+-            None if virtual_prefix => state.long.get(state.key_buf.as_slice()).copied(),
+-            None => state.long.get(unit).copied(),
+-        };
+-        if let Some((offset, len)) = cached {
+-            if let Some(key) = packed {
+-                state.front_keys[front_idx] = key;
+-                state.front_vals[front_idx] = (offset, len);
 +        self.encode_unit_miss::<ALIGNED, F>(state, unit, packed, front_idx, virtual_prefix, raw, f);
 +    }
 +
@@ -751,37 +1041,60 @@
 +        raw: bool,
 +        f: &mut F,
 +    ) {
-         let cached = match packed {
-             Some(key) => state.short.get(&key).copied(),
-             None if virtual_prefix => state.long.get(state.key_buf.as_slice()).copied(),
-             None => state.long.get(unit).copied(),
-         };
-         if let Some((offset, len)) = cached {
--            if let Some(key) = packed {
--                state.front_keys[front_idx] = key;
--                state.front_vals[front_idx] = (offset, len);
--            }
-             let start = offset as usize;
++        use std::hash::BuildHasher;
++        let long_key = if virtual_prefix { state.key_buf.as_slice() } else { unit };
++        let mut hash = 0;
++        if let Some(key) = packed {
++            if let Some(value) = state.short.remove(&key) {
++                state.admit::<ALIGNED>(front_idx, key, value);
++                value.emit(&state.arena, f);
++                return;
++            }
++        } else {
++            // A hash collision is a miss. Store long bytes in a contiguous
++            // arena so dropping a worker has no per-key destructor loop.
++            hash = FxBuildHasher.hash_one(long_key);
++            if let Some(&(start, end, value)) = state.long.get(&hash)
++                && &state.long_bytes[start..end] == long_key
++            {
++                value.emit(&state.arena, f);
++                return;
+             }
+-            let start = offset as usize;
 -            // SAFETY: every cached (offset, len) was recorded right after
 -            // appending those `len` tokens at `offset`, and `arena` never
 -            // shrinks, so the range is always in bounds.
 -            f(unsafe { state.arena.get_unchecked(start..start + len as usize) });
-+            // SAFETY: every cached range is inserted after appending its
-+            // token IDs, and the arena never shrinks.
-+            let tokens = unsafe { state.arena.get_unchecked(start..start + len as usize) };
-+            if let Some(key) = packed
-+                && let Some(value) = FrontValue::pack(offset, tokens)
-+            {
-+                state.front.set::<ALIGNED>(front_idx, key, value);
-+            }
-+            f(tokens);
-             return;
+-            return;
          }
-
+ 
          // Miss: character init → ranked merge, then record in the arena.
 -        state.symbols.clear();
 -        if virtual_prefix {
 -            state.symbols.extend_from_slice(&self.space_init);
+-        }
+-        // SAFETY: units start at mark starts and end at mark starts or the
+-        // chunk end, all of which are char boundaries of the original &str.
+-        let unit_str = unsafe { std::str::from_utf8_unchecked(unit) };
+-        self.init_symbols(unit_str, raw, &mut state.symbols);
+-        bpe_merge_symbols_ranked(&self.merges, &mut state.symbols);
+-
+-        let offset = state.arena.len() as u32;
+-        let len = state.symbols.len() as u32;
+-        state.arena.extend_from_slice(&state.symbols);
+-        match packed {
+-            Some(key) => {
+-                state.short.insert(key, (offset, len));
+-                state.front_keys[front_idx] = key;
+-                state.front_vals[front_idx] = (offset, len);
+-            }
+-            None => {
+-                let key: Box<[u8]> = if virtual_prefix {
+-                    state.key_buf.as_slice().into()
+-                } else {
+-                    unit.into()
+-                };
+-                state.long.insert(key, (offset, len));
 +        let fused = raw && state.ascii_ranked.as_deref().zip(packed)
 +            .is_some_and(|(ascii, key)| ascii.encode(self, key, &mut state.symbols));
 +        if !fused {
@@ -793,24 +1106,44 @@
 +            let unit_str = unsafe { std::str::from_utf8_unchecked(unit) };
 +            self.init_symbols(unit_str, raw, &mut state.symbols);
 +            bpe_merge_symbols_ranked(&self.merges, &mut state.symbols);
-         }
--        // SAFETY: units start at mark starts and end at mark starts or the
--        // chunk end, all of which are char boundaries of the original &str.
--        let unit_str = unsafe { std::str::from_utf8_unchecked(unit) };
--        self.init_symbols(unit_str, raw, &mut state.symbols);
--        bpe_merge_symbols_ranked(&self.merges, &mut state.symbols);
-
-         let offset = state.arena.len() as u32;
-         let len = state.symbols.len() as u32;
-@@ -1370,8 +1893,9 @@
-         match packed {
-             Some(key) => {
-                 state.short.insert(key, (offset, len));
--                state.front_keys[front_idx] = key;
--                state.front_vals[front_idx] = (offset, len);
-+                if let Some(value) = FrontValue::pack(offset, &state.symbols) {
-+                    state.front.set::<ALIGNED>(front_idx, key, value);
-+                }
++        }
++
++        if let Ok(offset) = u32::try_from(state.arena.len())
++            && let Some(value) = FrontValue::pack(offset, &state.symbols)
++        {
++            if value.0 & FrontValue::INLINE == 0 {
++                state.arena.extend_from_slice(&state.symbols);
++            }
++            if let Some(key) = packed {
++                state.admit::<ALIGNED>(front_idx, key, value);
++            } else {
++                let start = state.long_bytes.len();
++                state.long_bytes.extend_from_slice(long_key);
++                state.long.insert(hash, (start, state.long_bytes.len(), value));
              }
-             None => {
-                 let key: Box<[u8]> = if virtual_prefix {
+         }
+         f(&state.symbols);
+@@ -1411,7 +1987,12 @@
+             }
+             let mut buf = [0u8; 4];
+             let ch_bytes = ch.encode_utf8(&mut buf).as_bytes();
+-            if let Some(&id) = self.vocab_inv.get(ch_bytes) {
++            let token = if self.scalar_ids.is_empty() {
++                self.vocab_inv.get(ch_bytes).copied()
++            } else {
++                self.scalar_ids[ch as usize].checked_sub(1).map(TokenId)
++            };
++            if let Some(id) = token {
+                 symbols.push(id);
+             } else {
+                 for &b in ch_bytes {
+--- a/src/load_tokenizer/hf.rs
++++ b/src/load_tokenizer/hf.rs
+@@ -396,6 +396,7 @@
+     extend_vocab_with_added_tokens(&mut vocab, &tj.added_tokens);
+ 
+     let mut model = SentencePieceBPE {
++        scalar_ids: Vec::new(),
+         merges,
+         vocab,
+         vocab_inv,

@@ -1,6 +1,6 @@
 //! Build Gemma's runtime tokenizer directly from its public JSON asset.
 
-use crate::bpe::sentencepiece::{AddedTokenSpec, NUM_SPLIT_BYTES, NormOp, WordSplit};
+use crate::bpe::sentencepiece::{AddedTokenSpec, NUM_SPLIT_BYTES, NormOp, ScannerVocabulary, WordSplit};
 use crate::bpe::{SentencePieceBPE, ranked_merge_key};
 use crate::load_tokenizer::hf::{HfTokenizer, load_hf_slice};
 use crate::token::TokenId;
@@ -129,34 +129,36 @@ fn byte_token(spelling: &str) -> Option<u8> {
     }
 }
 
-fn build_vocab(
+// The private Arrow encoder cannot decode. Derive scanner safety from
+// every spelling, but retain only initial Unicode symbols. This avoids
+// building and then destroying a reference-counted string per BPE token.
+fn compile_initials(
     original: &Vocabulary<'_>,
-) -> Result<(Vec<Arc<[u8]>>, FxHashMap<Arc<[u8]>, TokenId>, [Option<TokenId>; 256])> {
-    let mut vocab = vec![Arc::<[u8]>::from([]); original.len()];
-    let mut inverse = FxHashMap::with_capacity_and_hasher(original.len(), FxBuildHasher);
+) -> Result<(Vec<u32>, FxHashMap<Arc<[u8]>, TokenId>, [Option<TokenId>; 256], ScannerVocabulary)> {
+    let mut seen = vec![false; original.len()];
+    let mut scalar = vec![0u32; 0x110000];
+    let mut inverse = FxHashMap::with_hasher(FxBuildHasher);
     let mut fallback = [None; 256];
     for (spelling, &id) in original {
-        if let Some(byte) = byte_token(&spelling.0) {
-            let bytes = Arc::<[u8]>::from([byte]);
-            let entry = vocab.get_mut(id as usize).ok_or_else(|| eyre!("invalid Gemma byte token id"))?;
-            ensure!(entry.is_empty(), "duplicate Gemma byte token");
-            *entry = Arc::clone(&bytes);
-            inverse.insert(bytes, TokenId(id));
+        let text = spelling.0.as_ref();
+        let used = seen.get_mut(id as usize).ok_or_else(|| eyre!("invalid Gemma token id"))?;
+        ensure!(!*used && !text.is_empty(), "invalid Gemma vocabulary");
+        *used = true;
+        if let Some(byte) = byte_token(text) {
             fallback[byte as usize] = Some(TokenId(id));
+        } else if let Some(ch) = text.chars().next() && ch.len_utf8() == text.len() {
+            scalar[ch as usize] = id.checked_add(1).ok_or_else(|| eyre!("id overflow"))?;
+            if ch.is_ascii() || ch == '▁' {
+                inverse.insert(Arc::from(text.as_bytes()), TokenId(id));
+            }
         }
     }
-    for (spelling, &id) in original {
-        if byte_token(&spelling.0).is_none() {
-            let entry = vocab.get_mut(id as usize).ok_or_else(|| eyre!("invalid Gemma token id"))?;
-            ensure!(entry.is_empty() && !spelling.0.is_empty(), "invalid Gemma vocabulary");
-            let bytes = Arc::<[u8]>::from(spelling.0.as_bytes());
-            *entry = Arc::clone(&bytes);
-            // A literal character takes precedence over a fallback spelling
-            // with the same raw bytes, as in Gigatoken's stock SP loader.
-            inverse.insert(bytes, TokenId(id));
-        }
-    }
-    Ok((vocab, inverse, fallback))
+    let pieces = original.keys().filter_map(|spelling| {
+        let text = spelling.0.as_ref();
+        byte_token(text).is_none().then_some(text.as_bytes())
+    });
+    let scanner = ScannerVocabulary::build(pieces, false);
+    Ok((scalar, inverse, fallback, scanner))
 }
 
 fn rank_merges<'a>(vocab: &Vocabulary<'a>, merges: &Merges<'a>) -> Result<Ranked> {
@@ -214,14 +216,15 @@ fn rank_merges<'a>(vocab: &Vocabulary<'a>, merges: &Merges<'a>) -> Result<Ranked
 
 fn load_pretty_gemma(source: &[u8]) -> Result<SentencePieceBPE> {
     let (rules, vocabulary, merges) = split_asset(source)?;
-    let (ranked, (vocab, vocab_inv, byte_fallback_ids)) = std::thread::scope(|scope| {
-        let decoded = scope.spawn(|| build_vocab(&vocabulary));
+    let (ranked, (scalar_ids, vocab_inv, byte_fallback_ids, scanner)) = std::thread::scope(|scope| {
+        let decoded = scope.spawn(|| compile_initials(&vocabulary));
         let ranked = rank_merges(&vocabulary, &merges)?;
         Ok::<_, eyre::Report>((ranked, decoded.join().expect("Gemma vocabulary decoder")?))
     })?;
     let mut model = SentencePieceBPE {
         merges: ranked,
-        vocab,
+        scalar_ids,
+        vocab: Vec::new(),
         vocab_inv,
         byte_fallback_ids,
         added_tokens: rules.added_tokens.into_iter().map(|token| AddedTokenSpec {
@@ -243,6 +246,6 @@ fn load_pretty_gemma(source: &[u8]) -> Result<SentencePieceBPE> {
         cross_pieces: Vec::new(),
         cross_prev: [0; 4],
     };
-    model.finalize_speed_paths();
+    model.install_scanner_vocabulary(scanner);
     Ok(model)
 }
