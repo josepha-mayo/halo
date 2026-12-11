@@ -40,12 +40,10 @@
      m.add("SpecialTokenFound", py.get_type::<SpecialTokenFound>())?;
 --- a/src/bpe/sentencepiece.rs
 +++ b/src/bpe/sentencepiece.rs
-@@ -552,6 +552,69 @@
-         self.cross_pieces
-             .iter()
+@@ -554,6 +554,69 @@
              .any(|(pre, post)| bytes[..mark_pos].ends_with(pre) && after.starts_with(post))
-+    }
-+
+     }
+
 +    /// A raw block can classify the possible crossing predecessor with
 +    /// one SIMD compare when the model has at most one such byte.
 +    fn single_cross_predecessor(&self) -> Option<Option<u8>> {
@@ -107,13 +105,15 @@
 +            cuts |= (cut as u32) << bit;
 +        }
 +        cuts
-     }
- 
++    }
++
      /// Whether an oversized document can be split into fragments that encode
-@@ -862,17 +925,185 @@
+     /// independently with token-identical output (see
+     /// [`Self::safe_fragment_ranges`]). Requires the raw fast path: its
+@@ -862,17 +925,281 @@
      (h >> (64 - FRONT_BITS)) as usize
  }
- 
+
 +// This small table replaces two variable-width mask calculations.
 +const SCANNER_KEY_MASKS: [u128; 16] = {
 +    let mut masks = [0; 16];
@@ -286,6 +286,102 @@
 +    unsafe fn prefetch<const ALIGNED: bool>(&self, _: usize) {}
 +}
 +
++const ASCII_SYMBOLS: usize = 128;
++const PACKED_UNIT_BYTES: usize = 15;
++const ASCII_FLAGS: u128 = 0x0080_8080_8080_8080_8080_8080_8080_8080;
++const NO_RANKED_PAIR: u64 = u64::MAX;
++
++/// A compact model-local lookup for initial pairs of raw ASCII bytes.
++/// Every pair created after a merge still uses the model's ranked map.
++pub(crate) struct AsciiRanked {
++    symbols: [TokenId; ASCII_SYMBOLS],
++    initial_pairs: Box<[u64]>,
++}
++
++impl AsciiRanked {
++    pub(crate) fn build(model: &SentencePieceBPE) -> Option<Self> {
++        let [space] = model.space_init.as_slice() else { return None };
++        let mut symbols = [TokenId(0); ASCII_SYMBOLS];
++        for (byte, symbol) in symbols.iter_mut().enumerate() {
++            *symbol = if byte == b' ' as usize { *space } else { model.ascii_init[byte]? };
++        }
++        let mut initial_pairs = Vec::with_capacity(ASCII_SYMBOLS * ASCII_SYMBOLS);
++        for left in symbols {
++            for right in symbols {
++                initial_pairs.push(Self::pair(model, left, right));
++            }
++        }
++        Some(Self { symbols, initial_pairs: initial_pairs.into_boxed_slice() })
++    }
++
++    #[inline(always)]
++    fn pair(model: &SentencePieceBPE, left: TokenId, right: TokenId) -> u64 {
++        model.merges.get(&crate::bpe::ranked_merge_key(left, right))
++            .map_or(NO_RANKED_PAIR, |&(id, rank)| (u64::from(rank) << 32) | u64::from(id.0))
++    }
++
++    fn encode(&self, model: &SentencePieceBPE, key: u128, out: &mut Vec<TokenId>) -> bool {
++        if key & ASCII_FLAGS != 0 {
++            return false;
++        }
++        let bytes = key.to_le_bytes();
++        let len = usize::from(bytes[PACKED_UNIT_BYTES]);
++        debug_assert!((1..=PACKED_UNIT_BYTES).contains(&len));
++        let mut tokens = [TokenId(0); PACKED_UNIT_BYTES];
++        let mut pairs = [NO_RANKED_PAIR; PACKED_UNIT_BYTES];
++        let mut next: [u8; PACKED_UNIT_BYTES] = std::array::from_fn(|i| (i + 1) as u8);
++        let mut prev: [u8; PACKED_UNIT_BYTES] = std::array::from_fn(|i| (i as u8).wrapping_sub(1));
++
++        let mut left = usize::from(bytes[0]);
++        tokens[0] = self.symbols[left];
++        for i in 1..len {
++            let right = usize::from(bytes[i]);
++            tokens[i] = self.symbols[right];
++            pairs[i - 1] = self.initial_pairs[left * ASCII_SYMBOLS + right];
++            left = right;
++        }
++        loop {
++            let mut best_rank = u32::MAX;
++            let mut best_pos = 0;
++            for (position, &pair) in pairs[..len - 1].iter().enumerate() {
++                let rank = (pair >> 32) as u32;
++                if rank < best_rank {
++                    best_rank = rank;
++                    best_pos = position;
++                }
++            }
++            if best_rank == u32::MAX {
++                break;
++            }
++            // Equal ranks retain the leftmost occurrence. Edges on distant
++            // survivors keep their original position and rank.
++            let merged = TokenId(pairs[best_pos] as u32);
++            tokens[best_pos] = merged;
++            let dead = usize::from(next[best_pos]);
++            let right = usize::from(next[dead]);
++            next[best_pos] = right as u8;
++            pairs[dead] = NO_RANKED_PAIR;
++            pairs[best_pos] = if right < len {
++                prev[right] = best_pos as u8;
++                Self::pair(model, merged, tokens[right])
++            } else {
++                NO_RANKED_PAIR
++            };
++            let left = usize::from(prev[best_pos]);
++            if left < len {
++                pairs[left] = Self::pair(model, tokens[left], merged);
++            }
++        }
++        out.clear();
++        let mut index = 0;
++        while index < len {
++            out.push(tokens[index]);
++            index = usize::from(next[index]);
++        }
++        true
++    }
++}
++
  pub struct EncodeState {
      /// Append-only arena of encoded token IDs; cache entries are
      /// `(offset, len)` slices into it.
@@ -303,14 +399,15 @@
      /// Cache for units of ≤ 15 key bytes (the overwhelming majority), keyed
      /// by the same packed `u128` scheme as the byte-level path.
      short: HashMap<u128, (u32, u32), FxBuildHasher>,
-@@ -882,19 +1113,39 @@
+@@ -882,21 +1209,43 @@
      symbols: Vec<TokenId>,
      /// Scratch for composing keys with a virtual leading space.
      key_buf: Vec<u8>,
 +    probe_batch: bool,
 +    cut_masks: bool,
++    pub(crate) ascii_ranked: Option<Arc<AsciiRanked>>,
  }
- 
+
  impl EncodeState {
      pub fn new() -> Self {
 +        Self::with_front_layout(false, false, false)
@@ -327,12 +424,12 @@
              long: HashMap::with_hasher(FxBuildHasher),
              symbols: Vec::new(),
              key_buf: Vec::new(),
--        }
 +            probe_batch,
 +            cut_masks: probe_batch && cut_masks,
-+        }
-+    }
-+
++            ascii_ranked: None,
+         }
+     }
+
 +    pub(crate) fn probe_batch_enabled(&self) -> bool {
 +        self.probe_batch
 +    }
@@ -343,15 +440,15 @@
 +
 +    pub(crate) fn cut_masks_enabled(&self) -> bool {
 +        self.cut_masks
-     }
- 
-     /// Number of cached units (for diagnostics).
-@@ -1009,6 +1260,17 @@
-         f: &mut F,
-     ) {
-         self.encode_raw_from(state, input, SectionPos::First, f);
 +    }
 +
+     /// Number of cached units (for diagnostics).
+     pub fn cache_size(&self) -> usize {
+         self.short.len() + self.long.len()
+@@ -1011,6 +1360,17 @@
+         self.encode_raw_from(state, input, SectionPos::First, f);
+     }
+
 +    /// Skip literal-token matching only when the caller has ruled out
 +    /// every raw added-token spelling. Normalized matches still run.
 +    pub(crate) fn encode_without_literal_tokens<F: FnMut(&[TokenId])>(
@@ -361,10 +458,12 @@
 +        f: &mut F,
 +    ) {
 +        self.encode_section_cb(state, input, SectionPos::First, f);
-     }
- 
++    }
++
      /// [`Self::encode_raw_cb`] with the position of the input's leading
-@@ -1176,10 +1438,33 @@
+     /// section given explicitly: `First` for a whole document,
+     /// `Continuation` for a non-first fragment of one (see
+@@ -1176,10 +1536,33 @@
          raw: bool,
          f: &mut F,
      ) {
@@ -401,8 +500,8 @@
 +            }
          }
      }
- 
-@@ -1187,7 +1472,7 @@
+
+@@ -1187,7 +1570,7 @@
      /// by bit, closing a unit at each qualifying mark. Candidates are dense
      /// in natural text (~1 per 5 bytes), so the block mask is kept in a
      /// register and the per-candidate hot path is a couple of bit ops.
@@ -411,14 +510,14 @@
          &self,
          state: &mut EncodeState,
          bytes: &[u8],
-@@ -1200,8 +1485,17 @@
+@@ -1200,8 +1583,17 @@
          let mut unit_start = 0usize;
          let mut last_mark_end = usize::MAX;
          let mut first_unit = true;
 +        let tail_limit = bytes.len().saturating_sub(15);
 +        let mut batch: ProbeBatch = [std::mem::MaybeUninit::uninit(); PROBES_PER_BATCH];
 +        let mut count = 0usize;
- 
+
          let splats = self.split_bytes.map(u8x16::splat);
 +        let cut_mode = if RAW && BATCHED && state.cut_masks_enabled() {
 +            self.single_cross_predecessor()
@@ -426,10 +525,10 @@
 +            None
 +        };
 +        let cross_splat = cut_mode.flatten().map(u8x16::splat);
- 
+
          let mut block = 0usize;
          while block < bytes.len() {
-@@ -1211,6 +1505,41 @@
+@@ -1211,6 +1603,41 @@
                  let hi = u8x16::from_slice(&bytes[block + 16..]);
                  let mut m_lo = lo.simd_eq(u8x16::splat(0xE2));
                  let mut m_hi = hi.simd_eq(u8x16::splat(0xE2));
@@ -471,7 +570,7 @@
                  if RAW {
                      m_lo |= lo.simd_eq(u8x16::splat(b' '));
                      m_hi |= hi.simd_eq(u8x16::splat(b' '));
-@@ -1251,12 +1580,9 @@
+@@ -1251,12 +1678,9 @@
                          && mark_pos != unit_start
                          && !self.piece_spans_boundary(bytes, mark_pos, width)
                      {
@@ -487,7 +586,7 @@
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1272,12 +1598,9 @@
+@@ -1272,12 +1696,9 @@
                      }
                      let safe = &self.split_safe[byte as usize];
                      if safe[(prev >> 6) as usize] & (1 << (prev & 63)) != 0 {
@@ -503,7 +602,7 @@
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1289,12 +1612,99 @@
+@@ -1289,12 +1710,99 @@
          // `unit_start` only ever advances to a mark position < len, so a
          // non-empty chunk always has a final unit.
          if unit_start < bytes.len() {
@@ -609,7 +708,7 @@
              );
          }
      }
-@@ -1304,7 +1714,7 @@
+@@ -1304,7 +1812,7 @@
      /// byte-equal keys always encode identically), with a `b' '` prefix for
      /// the virtual leading space.
      #[inline]
@@ -618,7 +717,7 @@
          &self,
          state: &mut EncodeState,
          unit: &[u8],
-@@ -1324,32 +1734,44 @@
+@@ -1324,45 +1832,60 @@
          let mut front_idx = 0;
          if let Some(key) = packed {
              front_idx = front_index(key);
@@ -678,8 +777,32 @@
 +            f(tokens);
              return;
          }
- 
-@@ -1370,8 +1792,9 @@
+
+         // Miss: character init → ranked merge, then record in the arena.
+-        state.symbols.clear();
+-        if virtual_prefix {
+-            state.symbols.extend_from_slice(&self.space_init);
++        let fused = raw && state.ascii_ranked.as_deref().zip(packed)
++            .is_some_and(|(ascii, key)| ascii.encode(self, key, &mut state.symbols));
++        if !fused {
++            state.symbols.clear();
++            if virtual_prefix {
++                state.symbols.extend_from_slice(&self.space_init);
++            }
++            // SAFETY: units start and end at valid character boundaries.
++            let unit_str = unsafe { std::str::from_utf8_unchecked(unit) };
++            self.init_symbols(unit_str, raw, &mut state.symbols);
++            bpe_merge_symbols_ranked(&self.merges, &mut state.symbols);
+         }
+-        // SAFETY: units start at mark starts and end at mark starts or the
+-        // chunk end, all of which are char boundaries of the original &str.
+-        let unit_str = unsafe { std::str::from_utf8_unchecked(unit) };
+-        self.init_symbols(unit_str, raw, &mut state.symbols);
+-        bpe_merge_symbols_ranked(&self.merges, &mut state.symbols);
+
+         let offset = state.arena.len() as u32;
+         let len = state.symbols.len() as u32;
+@@ -1370,8 +1893,9 @@
          match packed {
              Some(key) => {
                  state.short.insert(key, (offset, len));
