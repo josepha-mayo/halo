@@ -2,6 +2,7 @@
 
 mod gemma_loader;
 
+use crate::bpe::sentencepiece::{AsciiRanked, EncodeState};
 use crate::halo_parquet_plain::{DecodedPage, decode_page};
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
@@ -65,21 +66,26 @@ impl GemmaTokenizer {
 #[pymethods]
 impl GemmaTokenizer {
     #[new]
-    #[pyo3(signature = (source, probe_batch=true, aligned_front=true, cut_masks=true))]
+    #[pyo3(signature = (source, probe_batch=true, aligned_front=true, cut_masks=true, fused_ascii=true))]
     fn new(
         py: Python<'_>,
         source: PyBackedBytes,
         probe_batch: bool,
         aligned_front: bool,
         cut_masks: bool,
+        fused_ascii: bool,
     ) -> PyResult<Self> {
         py.detach(|| {
             let model = gemma_loader::load_gemma(source.as_ref())
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
             let angle_tokens_only = model.added_tokens.iter().all(|token| token.content.starts_with('<'));
+            let mut state = EncodeState::with_front_layout(probe_batch, aligned_front, cut_masks);
+            if fused_ascii {
+                state.ascii_ranked = AsciiRanked::build(&model).map(Arc::new);
+            }
             Ok(Self {
                 model: Arc::new(model),
-                state: crate::bpe::sentencepiece::EncodeState::with_front_layout(probe_batch, aligned_front, cut_masks),
+                state,
                 angle_tokens_only,
             })
         })
@@ -97,15 +103,19 @@ impl GemmaTokenizer {
         self.state.cut_masks_enabled()
     }
 
+    fn fused_ascii_enabled(&self) -> bool {
+        self.state.ascii_ranked.is_some()
+    }
+
     fn copy_worker(&self, py: Python<'_>) -> Self {
-        py.detach(|| Self {
-            model: Arc::clone(&self.model),
-            state: crate::bpe::sentencepiece::EncodeState::with_front_layout(
+        py.detach(|| {
+            let mut state = EncodeState::with_front_layout(
                 self.state.probe_batch_enabled(),
                 self.state.aligned_front_enabled(),
                 self.state.cut_masks_enabled(),
-            ),
-            angle_tokens_only: self.angle_tokens_only,
+            );
+            state.ascii_ranked = self.state.ascii_ranked.clone();
+            Self { model: Arc::clone(&self.model), state, angle_tokens_only: self.angle_tokens_only }
         })
     }
 
