@@ -12,8 +12,9 @@ pytestmark = pytest.mark.cpu
 
 
 @pytest.mark.parametrize("aligned_front", [False, True])
+@pytest.mark.parametrize("cut_masks", [False, True])
 @pytest.mark.parametrize(("cap", "eos"), [(None, None), (14, 1), (0, 1)])
-def test_batched_probes_preserve_collisions_and_literal_tokens(cap, eos, aligned_front):
+def test_batched_probes_preserve_collisions_and_literal_tokens(cap, eos, aligned_front, cut_masks):
     pieces = ["<unk>", "<eos>", "<act>", "▁", "a", "b", ">", "<", "/", "é", "▁a", "ab", "▁ab", ">▁", ">▁<", ">▁</"]
     pieces.extend(f"<0x{byte:02X}>" for byte in range(256))
     tokenizer = Tokenizer(
@@ -29,10 +30,11 @@ def test_batched_probes_preserve_collisions_and_literal_tokens(cap, eos, aligned
     tokenizer.pre_tokenizer = Split(" ", behavior="merged_with_previous")
     tokenizer.add_special_tokens([AddedToken("<act>", normalized=False, special=True)])
     native = GemmaTokenizer(
-        tokenizer.to_str(pretty=True).encode(), aligned_front=aligned_front
+        tokenizer.to_str(pretty=True).encode(), aligned_front=aligned_front, cut_masks=cut_masks
     ).copy_worker()
     assert native.probe_batch_enabled()
     assert native.aligned_front_enabled() == aligned_front
+    assert native.cut_masks_enabled() == cut_masks
 
     # The two space-prefixed words hash to the same short-cache slot.
     words = ("antinuuk", "rqbhrlvj")
@@ -41,6 +43,7 @@ def test_batched_probes_preserve_collisions_and_literal_tokens(cap, eos, aligned
         for count in (63, 64, 65, 129)
     ]
     rows += ["> </x é<act>ab ▁汉🙂\x00 " + rows[-1] + "<act>>▁</", " " * 48, "é"]
+    rows.extend("a" * offset + "▁ ▁ > </ é🙂, b" for offset in (29, 30, 31, 32, 61, 62, 63, 64))
     encoded = [row.encode() for row in rows]
     bounds = [0]
     for row in encoded:
