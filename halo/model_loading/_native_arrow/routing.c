@@ -26,7 +26,7 @@ static int requires_stock(const uint8_t *text, size_t index, size_t length, cons
 }
 
 __attribute__((target("avx2")))
-static int route_span(const uint8_t *text, size_t length, const uint8_t *blocked) {
+static size_t first_hazard(const uint8_t *text, size_t length, const uint8_t *blocked) {
     const __m256i marker = _mm256_set1_epi8('<');
     size_t index = 0;
     for (; length - index >= 32; index += 32) {
@@ -36,12 +36,12 @@ static int route_span(const uint8_t *text, size_t length, const uint8_t *blocked
         uint32_t candidates = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(block, markers));
         while (candidates) {
             const unsigned bit = (unsigned)__builtin_ctz(candidates);
-            if (requires_stock(text, index + bit, length, blocked)) return 1;
+            if (requires_stock(text, index + bit, length, blocked)) return index + bit + 1;
             candidates &= candidates - 1;
         }
     }
     for (; index < length; index++) {
-        if (requires_stock(text, index, length, blocked)) return 1;
+        if (requires_stock(text, index, length, blocked)) return index + 1;
     }
     return 0;
 }
@@ -53,7 +53,7 @@ int halo_route_qwen(const uint8_t *source, size_t length, const int64_t *offsets
         const size_t left = (size_t)offsets[row];
         const size_t right = (size_t)offsets[row + 1];
         if (right > length || left > right) return 0;
-        out[row] = (uint8_t)route_span(source + left, right - left, blocked);
+        out[row] = (uint8_t)(first_hazard(source + left, right - left, blocked) != 0);
     }
     return 1;
 }
@@ -65,7 +65,19 @@ int halo_route_qwen_spans(const uint8_t *source, size_t length, const int64_t *b
         const int64_t left = bounds[2 * row];
         const int64_t right = bounds[2 * row + 1];
         if (left < 0 || right < left || (uint64_t)right > length) return 0;
-        out[row] = (uint8_t)route_span(source + left, (size_t)(right - left), blocked);
+        out[row] = (uint8_t)(first_hazard(source + left, (size_t)(right - left), blocked) != 0);
+    }
+    return 1;
+}
+
+int halo_route_qwen_span_hazards(const uint8_t *source, size_t length, const int64_t *bounds,
+                                 size_t rows, const uint8_t *blocked, int64_t *out) {
+    if (!__builtin_cpu_supports("avx2")) return 0;
+    for (size_t row = 0; row < rows; ++row) {
+        const int64_t left = bounds[2 * row];
+        const int64_t right = bounds[2 * row + 1];
+        if (left < 0 || right < left || (uint64_t)right > length) return 0;
+        out[row] = (int64_t)first_hazard(source + left, (size_t)(right - left), blocked);
     }
     return 1;
 }
@@ -85,7 +97,7 @@ int halo_copy_qwen_spans(const uint8_t *source, size_t source_size,
         if (width > capacity - cursor || cursor > INT32_MAX) return 0;
         offsets[i] = (int32_t)cursor;
         memcpy(destination + cursor, source + left, width);
-        if (has_avx2) route[i] = (uint8_t)route_span(source + left, width, blocked);
+        if (has_avx2) route[i] = (uint8_t)(first_hazard(source + left, width, blocked) != 0);
         cursor += width;
     }
     if (cursor > INT32_MAX) return 0;

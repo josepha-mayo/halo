@@ -86,6 +86,14 @@ except (NameError, AttributeError):
     _ROUTE_SPANS = None
 
 
+try:
+    _ROUTE_HAZARDS = _LIBRARY.halo_route_qwen_span_hazards
+    _ROUTE_HAZARDS.argtypes = _ROUTE_SPANS.argtypes
+    _ROUTE_HAZARDS.restype = ctypes.c_int
+except (NameError, AttributeError):
+    _ROUTE_HAZARDS = None
+
+
 def span_routing_available() -> bool:
     """Check the native routing ISA without reading document bytes."""
     return _ROUTE is not None and _ROUTE_SPANS is not None and bool(_ROUTE_SPANS(None, 0, None, 0, _BLOCKED, None))
@@ -96,6 +104,23 @@ def route_qwen_spans(source: np.ndarray, bounds: np.ndarray, route: np.ndarray) 
     return bool(
         _ROUTE_SPANS(source.ctypes.data, len(source), bounds.ctypes.data, len(bounds), _BLOCKED, route.ctypes.data)
     )
+
+
+def qwen_span_hazard_bitmap() -> bytes | None:
+    """Expose the same Unicode9 guard used by the producer and native fragments."""
+    return _BLOCKED if _ROUTE is not None and _ROUTE_HAZARDS is not None else None
+
+
+def locate_qwen_span_hazards(source: np.ndarray, bounds: np.ndarray) -> np.ndarray | None:
+    """Return the first hazardous byte plus one, with zero for native rows."""
+    if _ROUTE is None or _ROUTE_HAZARDS is None:
+        return None
+    locations = np.empty(len(bounds), dtype=np.int64)
+    if _ROUTE_HAZARDS(
+        source.ctypes.data, len(source), bounds.ctypes.data, len(bounds), _BLOCKED, locations.ctypes.data
+    ):
+        return locations
+    return None
 
 
 def span_copy_available() -> bool:

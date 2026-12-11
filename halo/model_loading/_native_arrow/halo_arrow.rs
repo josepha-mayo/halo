@@ -18,11 +18,45 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use onig::Regex;
 use unicode_normalization_alignments::UnicodeNormalization;
 
+const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const FRAGMENT_WINDOW_BYTES: usize = 256;
+
+fn added_token_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"<|") || bytes.starts_with(b"<t") || bytes.starts_with(b"</t")
+}
+
+fn stock_hazard(text: &str, index: usize, ch: char, blocked: &[u8; 8192]) -> bool {
+    let cp = ch as usize;
+    if ch.is_ascii() {
+        ch == '<' && added_token_prefix(&text.as_bytes()[index..])
+    } else {
+        cp >= 0x10000 || blocked[cp >> 3] & (1 << (cp & 7)) != 0
+    }
+}
+
+fn next_stock_hazard(text: &str, from: usize, blocked: &[u8; 8192]) -> Option<usize> {
+    text[from..].char_indices().find_map(|(offset, ch)| {
+        let index = from + offset;
+        stock_hazard(text, index, ch, blocked).then_some(index)
+    })
+}
+
+fn stock_cut(bytes: &[u8], index: usize) -> bool {
+    // The space is on the right. The preceding ASCII alphanumeric cannot
+    // consume it, and the right lexical state can resume at that space.
+    index > 0
+        && index + 1 < bytes.len()
+        && bytes[index] == b' '
+        && bytes[index - 1].is_ascii_alphanumeric()
+        && bytes[index + 1].is_ascii_alphanumeric()
+}
+
 #[pyclass]
 struct StockRules {
     found_tokens: AhoCorasick,
     ids: Vec<u32>,
     split: Regex,
+    can_split_fragments: bool,
 }
 
 #[pymethods]
@@ -33,10 +67,13 @@ impl StockRules {
         if tokens.is_empty() || tokens.iter().any(String::is_empty) {
             return Err(PyValueError::new_err("Added token lists must be nonempty"));
         }
+        let can_split_fragments = pattern == QWEN_SPLIT && tokens.iter().all(|token| {
+            token.is_ascii() && added_token_prefix(token.as_bytes()) && !token.contains(' ')
+        });
         let found_tokens = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest)
             .build(&tokens).map_err(|error| PyValueError::new_err(error.to_string()))?;
         let split = Regex::new(pattern).map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(Self { found_tokens, ids, split })
+        Ok(Self { found_tokens, ids, split, can_split_fragments })
     }
 }
 
@@ -76,6 +113,41 @@ impl StockRules {
             cursor = hit.end();
         }
         self.encode_piece(tokenizer, &text[cursor..], output, limit);
+    }
+
+    fn encode_fragments(
+        &self, tokenizer: &mut Tokenizer, text: &str, first: usize,
+        blocked: &[u8; 8192], output: &mut Vec<u32>,
+    ) {
+        // The producer checked all bytes before first using the same guard.
+        // An unavailable or incompatible offset falls back to stock.
+        if !self.can_split_fragments
+            || !text.get(first..).and_then(|tail| tail.chars().next())
+                .is_some_and(|ch| stock_hazard(text, first, ch, blocked))
+        {
+            self.encode(tokenizer, text, output, usize::MAX);
+            return;
+        }
+        let bytes = text.as_bytes();
+        let mut cursor = 0;
+        let mut next = Some(first);
+        while let Some(hazard) = next {
+            let floor = cursor.max(hazard.saturating_sub(FRAGMENT_WINDOW_BYTES));
+            let ceiling = bytes.len().min(hazard.saturating_add(FRAGMENT_WINDOW_BYTES + 1));
+            let left = (floor..hazard).rev().find(|&point| stock_cut(bytes, point)).unwrap_or(cursor);
+            let right = (hazard + 1..ceiling).find(|&point| stock_cut(bytes, point)).unwrap_or(bytes.len());
+            if left > cursor {
+                tokenizer.encode_halo_qwen_prefix(&bytes[cursor..left], output, usize::MAX);
+            }
+            // Every added token was audited as having no ASCII space.
+            // These boundaries cannot split a literal or a stock pretoken.
+            self.encode(tokenizer, &text[left..right], output, usize::MAX);
+            cursor = right;
+            next = next_stock_hazard(text, cursor, blocked);
+        }
+        if cursor < bytes.len() {
+            tokenizer.encode_halo_qwen_prefix(&bytes[cursor..], output, usize::MAX);
+        }
     }
 }
 
@@ -286,6 +358,49 @@ impl ArrowTokenizer {
         let mut output = Vec::new();
         rules.encode(&mut self.tokenizer, text, &mut output, limit.unwrap_or(usize::MAX));
         output
+    }
+
+    /// Encode the producer's guarded rows with its certified first-match offset per row.
+    /// The input bitmap and offsets describe this exact source and original eligibility rule.
+    #[pyo3(signature = (text, bounds, selected, hazards, eos, rules, blocked, /))]
+    fn encode_stock_fragments<'py>(
+        &mut self,
+        py: Python<'py>,
+        text: PyReadonlyArray1<'py, u8>,
+        bounds: PyReadonlyArray1<'py, i64>,
+        selected: PyReadonlyArray1<'py, i64>,
+        hazards: Vec<usize>,
+        eos: u32,
+        rules: &StockRules,
+        blocked: &[u8],
+    ) -> PyResult<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<u32>>)> {
+        let text = text.as_slice()?;
+        let bounds = bounds.as_slice()?;
+        let selected = selected.as_slice()?;
+        let blocked: &[u8; 8192] = blocked.try_into()
+            .map_err(|_| PyValueError::new_err("Expected the audited BMP eligibility bitmap"))?;
+        if bounds.len() % 2 != 0 || selected.len() != hazards.len() || i32::try_from(eos).is_err() {
+            return Err(PyValueError::new_err("Invalid document bounds, hazard count or EOS ID"));
+        }
+        let mut offsets = Vec::with_capacity(selected.len() + 1);
+        let mut ids = Vec::new();
+        offsets.push(0);
+        for (&row, hazard) in selected.iter().zip(hazards) {
+            let [left, right] = *usize::try_from(row).ok()
+                .and_then(|i| i.checked_mul(2))
+                .and_then(|i| bounds.get(i..))
+                .and_then(|rest| rest.first_chunk::<2>())
+                .ok_or_else(|| PyValueError::new_err("Stock document row is outside the bounds"))?;
+            let doc = text.get(left as usize..right as usize)
+                .ok_or_else(|| PyValueError::new_err("Stock document span is outside the source"))?;
+            let doc = std::str::from_utf8(doc)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            rules.encode_fragments(&mut self.tokenizer, doc, hazard, blocked, &mut ids);
+            ids.push(eos);
+            offsets.push(i32::try_from(ids.len())
+                .map_err(|_| PyValueError::new_err("Stock tokens exceed the Arrow list offset range"))?);
+        }
+        Ok((offsets.into_pyarray(py), ids.into_pyarray(py)))
     }
 
     /// Run the existing BPE merges over pieces produced by the stock HF pretokenizer.

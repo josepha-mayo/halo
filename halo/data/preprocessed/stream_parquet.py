@@ -333,6 +333,7 @@ def _stage_parquet_inputs(
     slot_count: int,
     released: Connection,
     share_plain_pages: bool,
+    include_hazards: bool,
 ) -> None:
     """Decode Arrow outside the tokenizer's interpreter and stage source-order packing groups."""
     free = list(range(slot_count))
@@ -340,7 +341,7 @@ def _stage_parquet_inputs(
     def stage(group: pa.ChunkedArray | TextGroup | ParquetTextPage, index: int, slot: int) -> StagedSource:
         # The thread owns this slot until its result is handed to the consumer.
         if isinstance(group, ParquetTextPage):
-            spans = share_plain_page(group, storage, slot)
+            spans = share_plain_page(group, storage, slot, include_hazards=include_hazards)
             if spans is not None:
                 return spans
             group = group.decode_with_arrow()
@@ -435,6 +436,7 @@ def stage_parquet_inputs(
     scratch: str,
     *,
     share_plain_pages: bool = False,
+    include_hazards: bool = False,
 ) -> Iterator[StagedTextInputs]:
     """Overlap the tokenizer with an independently scheduled, bounded Parquet reader."""
     context = multiprocessing.get_context("fork")
@@ -457,6 +459,7 @@ def stage_parquet_inputs(
                 slot_count,
                 released,
                 share_plain_pages,
+                include_hazards,
             ),
             daemon=True,
         )
@@ -490,7 +493,9 @@ def _write_group(
     if isinstance(group, SharedTextSpans):
         assert worker_storage is not None and max_length is None
         source, bounds = group.read(worker_storage)
-        tokenized = encode_shared_spans(source, bounds, group.stock_rows, worker_encoder, eos_token_id)
+        tokenized = encode_shared_spans(
+            source, bounds, group.stock_rows, worker_encoder, eos_token_id, stock_hazards=group.stock_hazards
+        )
         with pa.ipc.new_stream(output_path, tokenized.schema) as writer:
             writer.write_table(tokenized)
         return len(tokenized)
@@ -724,8 +729,15 @@ def tokenize_arrow_text(
             if isinstance(source, _FlatTextTable) and source._source is not None:
                 parquet = stack.enter_context(closing(MappedTextParquet(source._source)))
                 stage_spans = ArrowTokenizer is not None and hasattr(ArrowTokenizer, "encode_arrow_spans")
+                include_hazards = (
+                    stage_spans
+                    and hasattr(ArrowTokenizer, "encode_stock_fragments")
+                    and os.environ.get("HALO_QWEN_NATIVE_STOCK_FRAGMENTS", "1") == "1"
+                )
                 staged = stack.enter_context(
-                    stage_parquet_inputs(parquet, config, staging, share_plain_pages=stage_spans)
+                    stage_parquet_inputs(
+                        parquet, config, staging, share_plain_pages=stage_spans, include_hazards=include_hazards
+                    )
                 )
             encoder, metadata = stack.enter_context(start_qwen_split_tokenizers(encoder._asset, defer_native=True))
             eos_id = metadata.eos_token_id

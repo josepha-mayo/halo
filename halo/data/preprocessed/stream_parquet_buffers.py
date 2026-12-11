@@ -47,6 +47,7 @@ class SharedTextSpans:
     bounds_bytes: int
     data_bytes: int
     stock_rows: tuple[int, ...]
+    stock_hazards: tuple[int, ...] | None = None
 
     def read(self, storage: mmap) -> tuple[np.ndarray, np.ndarray]:
         start = self.slot * TEXT_SLOT_BYTES

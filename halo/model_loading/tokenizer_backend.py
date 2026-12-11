@@ -149,6 +149,10 @@ class QwenRawTextEncoder:
         """Share this encoder's merge tables with the stock pretokenizer."""
         self._stock_encode = fallback
 
+    @property
+    def native_stock_rules(self):
+        return getattr(self._stock_encode, "rules", None)
+
     def encode_stock_pieces(self, pieces: list[bytes]) -> list[int]:
         self.prepare()
         assert self.arrow_encoder is not None

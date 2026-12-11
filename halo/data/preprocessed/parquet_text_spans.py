@@ -21,6 +21,7 @@ from halo.data.preprocessed.parquet_page_batches import (
 from halo.data.preprocessed.stream_parquet_buffers import TEXT_SLOT_BYTES, SharedText, SharedTextSpans
 from halo.model_loading._native_arrow.routing import (
     copy_and_route_qwen_spans,
+    locate_qwen_span_hazards,
     route_qwen_spans,
     route_stock,
     span_copy_available,
@@ -73,7 +74,9 @@ def parquet_text_pages(parquet: pq.ParquetFile, name: str, workers: int) -> Iter
     return (ParquetTextPage(mapped, column, nullable, dictionary, page) for frame in frames for page in frame)
 
 
-def share_plain_page(page: ParquetTextPage, storage: mmap, slot: int) -> SharedTextSpans | None:
+def share_plain_page(
+    page: ParquetTextPage, storage: mmap, slot: int, *, include_hazards: bool = False
+) -> SharedTextSpans | None:
     if _SPANS is None or page.page.encoding != 0:
         return None
     header, payload = _read_struct(memoryview(page.mapped).cast("B"), page.page.offset)
@@ -103,6 +106,14 @@ def share_plain_page(page: ParquetTextPage, storage: mmap, slot: int) -> SharedT
     if not keep.all():
         rows = int(np.count_nonzero(keep))
         bounds[:rows] = bounds[keep]
+    if include_hazards:
+        locations = locate_qwen_span_hazards(data, bounds[:rows])
+        if locations is not None:
+            stock_rows = np.flatnonzero(locations)
+            return SharedTextSpans(
+                slot, rows, bounds_bytes, data_bytes, tuple(stock_rows.tolist()),
+                tuple((locations[stock_rows] - 1).tolist()),
+            )
     stock = np.empty(rows, dtype=np.bool_)
     if not route_qwen_spans(data, bounds[:rows], stock):
         return None

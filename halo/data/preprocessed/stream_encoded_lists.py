@@ -7,7 +7,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from halo.model_loading._native_arrow.routing import route_stock
+from halo.model_loading._native_arrow.routing import qwen_span_hazard_bitmap, route_stock
 from halo.model_loading.tokenizer_backend import QWEN3_FALLBACK_CHARS, QwenRawTextEncoder
 
 _QWEN_WORD_BOUNDARY = re.compile(r"(?<=[A-Za-z0-9]) (?=[A-Za-z0-9])")
@@ -261,6 +261,8 @@ def encode_shared_spans(
     stock_positions: tuple[int, ...],
     encoder: QwenRawTextEncoder,
     eos_id: int,
+    *,
+    stock_hazards: tuple[int, ...] | None = None,
 ) -> pa.Table:
     """Encode views of decoded Parquet bytes as ordinary full Arrow rows."""
     direct = encoder.arrow_encoder
@@ -270,9 +272,19 @@ def encode_shared_spans(
     stock_rows = np.flatnonzero(needs_stock)
     native_rows = np.flatnonzero(~needs_stock)
     selected = native_rows if len(stock_rows) else None
-    native_offsets, native_ids = direct.encode_arrow_spans(source, bounds.reshape(-1), selected)
-    stock = [memoryview(source)[left:right].tobytes().decode() for left, right in bounds[stock_rows]]
-    stock_tokens = _encode_bfd_documents(stock, encoder, eos_id, None) if stock else None
+    flat_bounds = bounds.reshape(-1)
+    native_offsets, native_ids = direct.encode_arrow_spans(source, flat_bounds, selected)
+    stock_tokens = None
+    if len(stock_rows):
+        batch_fragments = getattr(direct, "encode_stock_fragments", None)
+        blocked = qwen_span_hazard_bitmap() if stock_hazards is not None and batch_fragments is not None else None
+        rules = encoder.native_stock_rules if blocked is not None else None
+        if batch_fragments is not None and blocked is not None and rules is not None:
+            offsets, ids = batch_fragments(source, flat_bounds, stock_rows, stock_hazards, eos_id, rules, blocked)
+            stock_tokens = pa.ListArray.from_arrays(offsets, pa.array(ids.view(np.int32)))
+        else:
+            stock = [memoryview(source)[left:right].tobytes().decode() for left, right in bounds[stock_rows]]
+            stock_tokens = _encode_bfd_documents(stock, encoder, eos_id, None)
     return _assemble_native_documents(
         direct, len(bounds), eos_id, native_rows, native_offsets, native_ids, stock_rows, stock_tokens
     )
