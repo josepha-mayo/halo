@@ -3,6 +3,7 @@
 Team lead: @josepha-mayo
 
 - Track `opt-hf`
+- Model `Qwen/Qwen3-4B-Instruct-2507`
 - Category `tokenization`
 - Reference row `qwen3-4b-tokenization-cpu16`
 - Public fork branch `opt-hf-tokenization-evidence`
