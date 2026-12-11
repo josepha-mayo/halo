@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import pickle
 from mmap import mmap
+from struct import pack
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,12 +14,57 @@ import pytest
 from datasets import Dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import PACK_BATCH_ROWS, coordinated_pack, scratch_dataset_maps
-from halo.data.preprocessed import qwen_stock_worker, stream_encoded_lists, stream_parquet
+from halo.data.preprocessed import parquet_text_spans, qwen_stock_worker, stream_encoded_lists, stream_parquet
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.parquet_page_batches import MappedTextParquet, parallel_text_batches
 from halo.data.preprocessed.parquet_text_spans import parquet_span_groups, share_span_text
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits
 from halo.data.preprocessed.stream_parquet_buffers import TEXT_SLOT_BYTES, share_text
+
+
+@pytest.mark.parametrize("optional", [False, True])
+def test_native_parquet_spans_decode_snappy_with_exact_bounds(optional):
+    read_spans = parquet_text_spans._SPANS
+    if read_spans is None:
+        pytest.skip("Native Linux Parquet decoder is unavailable.")
+
+    documents = (b"", "été".encode(), b"several repeated words " * 4096, b"tail")
+    definition = pack("<I2B", 2, 2 * len(documents), 1) if optional else b""
+    expanded = definition + b"".join(pack("<I", len(doc)) + doc for doc in documents)
+    compressed = pa.compress(expanded, codec="snappy")
+    destination = np.empty(len(expanded), dtype=np.uint8)
+    bounds = np.empty((len(documents), 2), dtype=np.int64)
+
+    assert read_spans(
+        compressed.address,
+        compressed.size,
+        destination.ctypes.data,
+        len(destination),
+        len(documents),
+        optional,
+        bounds.ctypes.data,
+    )
+    assert destination.tobytes() == expanded
+    assert tuple(destination[left:right].tobytes() for left, right in bounds) == documents
+
+    assert not read_spans(
+        compressed.address,
+        compressed.size - 1,
+        destination.ctypes.data,
+        len(destination),
+        len(documents),
+        optional,
+        bounds.ctypes.data,
+    )
+    assert not read_spans(
+        compressed.address,
+        compressed.size,
+        destination.ctypes.data,
+        len(destination) - 1,
+        len(documents),
+        optional,
+        bounds.ctypes.data,
+    )
 
 
 def _ids(text):

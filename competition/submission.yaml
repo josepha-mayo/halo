@@ -1,35 +1,35 @@
 schema: 1
 track: opt-hf
 partner_tracks: []
-title: Overlap Qwen Arrow assembly with worker teardown
-description: Assemble closed Arrow shards in source order while native tokenizer workers finish exiting.
+title: Accelerate Qwen Parquet decoding with AOCL Snappy
+description: Decode supported PLAIN Parquet pages with a faster Snappy implementation and retain the original
+  decoder as a fallback.
 base_commit: f954f04cc568610049f7ce008da531ad5d620661
 run:
   command: python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16
   config: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml
   gpus: 1
   hardware: RTX 6000 PRO
-  minutes: 6.1
+  minutes: 5.8
 result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
-  baseline: 4014902.1
-  value: 239610180.7
+  baseline: 4057176.1
+  value: 246059673.8
   conditions: 'reference row qwen3-4b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
-    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch
-    per side, 3 interleaved repeats per side, base f954f04cc568610049f7ce008da531ad5d620661, gain 59.6802
-    (+5868.02%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise
-    counted as 1.0 (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches,
-    whole_launch. Seconds from launch to exit, the median base/head and the head''s warm-up launch: whole
-    sample 40.8/14.8, 15.1. Seconds the head''s median saves in the clock and from launch to exit: whole
-    sample 25.5/26.0. The head''s warm-up launch in the clock over its measured median: whole sample 1.01.
-    CPU seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.62 by process
-    tree, 0.73/0.62 by cgroup.'
+    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per
+    side, 3 interleaved repeats per side, base f954f04cc568610049f7ce008da531ad5d620661, gain 60.6480 (+5964.80%):
+    the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0
+    (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch.
+    Seconds from launch to exit, the median base/head and the head''s warm-up launch: whole sample 40.5/14.9,
+    15.0. Seconds the head''s median saves in the clock and from launch to exit: whole sample 25.2/25.6. The
+    head''s warm-up launch in the clock over its measured median: whole sample 1.02. CPU seconds in the clock
+    per pinned CPU and second, the median base/head: whole sample 0.73/0.58 by process tree, 0.73/0.58 by cgroup.'
   points:
   - label: whole sample
-    baseline: 4014902.1
-    value: 239610180.7
+    baseline: 4057176.1
+    value: 246059673.8
   seed: null
 optimization:
   category: tokenization
@@ -57,11 +57,12 @@ builds_on:
 - https://github.com/marcelroed/gigatoken
 - https://www.unicode.org/Public/17.0.0/ucd/DerivedAge.txt
 - https://www.unicode.org/Public/17.0.0/ucd/DerivedNormalizationProps.txt
-writeup: https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/qwen-59.md
+- https://github.com/amd/aocl-compression/tree/675d5807ee07ef916eded5f088d6bcc82ba23198
+writeup: https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/qwen-60.md
 artifacts:
-- competition/evidence/qwen-59/result.json
-- competition/evidence/qwen-59/verification.json
-- competition/evidence/qwen-59/official-report.txt
+- competition/evidence/qwen-60/result.json
+- competition/evidence/qwen-60/verification.json
+- competition/evidence/qwen-60/official-report.txt
 agents:
 - name: Codex
   model: GPT-6
