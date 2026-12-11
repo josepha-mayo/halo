@@ -40,7 +40,12 @@
      m.add("SpecialTokenFound", py.get_type::<SpecialTokenFound>())?;
 --- a/src/bpe/sentencepiece.rs
 +++ b/src/bpe/sentencepiece.rs
-@@ -227,12 +227,121 @@
+@@ -1,3 +1,4 @@
++use crate::bpe::rank_frontier::{RankGraph, MAX_FRONTIER};
+ use crate::bpe::bpe_merge_symbols_ranked;
+ use crate::pretokenize::pack_pretoken_key;
+ use crate::token::TokenId;
+@@ -227,12 +228,122 @@
      pub rstrip: bool,
  }
  
@@ -159,10 +164,11 @@
  pub struct SentencePieceBPE {
 +    /// Present only for the encode-only Arrow adapter. Zero is absent.
 +    pub(crate) scalar_ids: Vec<u32>,
++    pub(crate) graph: Option<RankGraph>,
      /// Merges with explicit rank, keyed by [`crate::bpe::ranked_merge_key`]:
      /// `key(a, b) → (merged, rank)`.
      pub(crate) merges: HashMap<u64, (TokenId, u32), FxBuildHasher>,
-@@ -411,6 +520,12 @@
+@@ -411,6 +522,12 @@
      /// `raw_prepend`, `space_init`) from the assembled model. Must be called
      /// once by the loader after all other fields are final.
      pub(crate) fn finalize_speed_paths(&mut self) {
@@ -175,7 +181,7 @@
          self.space_init = match self.vocab_inv.get(SP_MARK.as_slice()) {
              Some(&id) => vec![id],
              None => SP_MARK
-@@ -440,102 +555,12 @@
+@@ -440,102 +557,12 @@
                  .expect("added-token automaton")
          });
  
@@ -283,7 +289,7 @@
      }
  
      /// Does some crossing vocab piece occur spanning the candidate unit
-@@ -554,6 +579,69 @@
+@@ -554,6 +581,69 @@
              .any(|(pre, post)| bytes[..mark_pos].ends_with(pre) && after.starts_with(post))
      }
  
@@ -353,7 +359,7 @@
      /// Whether an oversized document can be split into fragments that encode
      /// independently with token-identical output (see
      /// [`Self::safe_fragment_ranges`]). Requires the raw fast path: its
-@@ -862,44 +950,360 @@
+@@ -862,44 +952,371 @@
      (h >> (64 - FRONT_BITS)) as usize
  }
  
@@ -563,7 +569,12 @@
 +            .map_or(NO_RANKED_PAIR, |&(id, rank)| (u64::from(rank) << 32) | u64::from(id.0))
 +    }
 +
-+    fn encode(&self, model: &SentencePieceBPE, key: u128, out: &mut Vec<TokenId>) -> bool {
++    fn encode(
++        &self,
++        model: &SentencePieceBPE,
++        key: u128,
++        out: &mut Vec<TokenId>,
++    ) -> bool {
 +        if key & ASCII_FLAGS != 0 {
 +            return false;
 +        }
@@ -572,8 +583,6 @@
 +        debug_assert!((1..=PACKED_UNIT_BYTES).contains(&len));
 +        let mut tokens = [TokenId(0); PACKED_UNIT_BYTES];
 +        let mut pairs = [NO_RANKED_PAIR; PACKED_UNIT_BYTES];
-+        let mut next: [u8; PACKED_UNIT_BYTES] = std::array::from_fn(|i| (i + 1) as u8);
-+        let mut prev: [u8; PACKED_UNIT_BYTES] = std::array::from_fn(|i| (i as u8).wrapping_sub(1));
 +
 +        let mut left = usize::from(bytes[0]);
 +        tokens[0] = self.symbols[left];
@@ -583,6 +592,14 @@
 +            pairs[i - 1] = self.initial_pairs[left * ASCII_SYMBOLS + right];
 +            left = right;
 +        }
++        if let Some(graph) = &model.graph {
++            let kept = graph.merge(&mut tokens[..len], Some(&pairs[..len - 1]));
++            out.clear();
++            out.extend_from_slice(&tokens[..kept]);
++            return true;
++        }
++        let mut next: [u8; PACKED_UNIT_BYTES] = std::array::from_fn(|i| (i + 1) as u8);
++        let mut prev: [u8; PACKED_UNIT_BYTES] = std::array::from_fn(|i| (i as u8).wrapping_sub(1));
 +        loop {
 +            let mut best_rank = u32::MAX;
 +            let mut best_pos = 0;
@@ -726,7 +743,7 @@
      }
  }
  
-@@ -1011,6 +1415,17 @@
+@@ -1011,6 +1428,17 @@
          self.encode_raw_from(state, input, SectionPos::First, f);
      }
  
@@ -744,7 +761,7 @@
      /// [`Self::encode_raw_cb`] with the position of the input's leading
      /// section given explicitly: `First` for a whole document,
      /// `Continuation` for a non-first fragment of one (see
-@@ -1176,10 +1591,33 @@
+@@ -1176,10 +1604,33 @@
          raw: bool,
          f: &mut F,
      ) {
@@ -782,7 +799,7 @@
          }
      }
  
-@@ -1187,7 +1625,7 @@
+@@ -1187,7 +1638,7 @@
      /// by bit, closing a unit at each qualifying mark. Candidates are dense
      /// in natural text (~1 per 5 bytes), so the block mask is kept in a
      /// register and the per-candidate hot path is a couple of bit ops.
@@ -791,7 +808,7 @@
          &self,
          state: &mut EncodeState,
          bytes: &[u8],
-@@ -1200,8 +1638,17 @@
+@@ -1200,8 +1651,17 @@
          let mut unit_start = 0usize;
          let mut last_mark_end = usize::MAX;
          let mut first_unit = true;
@@ -809,7 +826,7 @@
  
          let mut block = 0usize;
          while block < bytes.len() {
-@@ -1211,6 +1658,41 @@
+@@ -1211,6 +1671,41 @@
                  let hi = u8x16::from_slice(&bytes[block + 16..]);
                  let mut m_lo = lo.simd_eq(u8x16::splat(0xE2));
                  let mut m_hi = hi.simd_eq(u8x16::splat(0xE2));
@@ -851,7 +868,7 @@
                  if RAW {
                      m_lo |= lo.simd_eq(u8x16::splat(b' '));
                      m_hi |= hi.simd_eq(u8x16::splat(b' '));
-@@ -1251,12 +1733,9 @@
+@@ -1251,12 +1746,9 @@
                          && mark_pos != unit_start
                          && !self.piece_spans_boundary(bytes, mark_pos, width)
                      {
@@ -867,7 +884,7 @@
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1272,12 +1751,9 @@
+@@ -1272,12 +1764,9 @@
                      }
                      let safe = &self.split_safe[byte as usize];
                      if safe[(prev >> 6) as usize] & (1 << (prev & 63)) != 0 {
@@ -883,7 +900,7 @@
                          );
                          first_unit = false;
                          unit_start = mark_pos;
-@@ -1289,12 +1765,99 @@
+@@ -1289,12 +1778,99 @@
          // `unit_start` only ever advances to a mark position < len, so a
          // non-empty chunk always has a final unit.
          if unit_start < bytes.len() {
@@ -989,7 +1006,7 @@
              );
          }
      }
-@@ -1304,7 +1867,7 @@
+@@ -1304,7 +1880,7 @@
      /// byte-equal keys always encode identically), with a `b' '` prefix for
      /// the virtual leading space.
      #[inline]
@@ -998,7 +1015,7 @@
          &self,
          state: &mut EncodeState,
          unit: &[u8],
-@@ -1324,62 +1887,75 @@
+@@ -1324,62 +1900,75 @@
          let mut front_idx = 0;
          if let Some(key) = packed {
              front_idx = front_index(key);
@@ -1105,7 +1122,7 @@
 +            // SAFETY: units start and end at valid character boundaries.
 +            let unit_str = unsafe { std::str::from_utf8_unchecked(unit) };
 +            self.init_symbols(unit_str, raw, &mut state.symbols);
-+            bpe_merge_symbols_ranked(&self.merges, &mut state.symbols);
++            self.merge_cold_symbols(&mut state.symbols);
 +        }
 +
 +        if let Ok(offset) = u32::try_from(state.arena.len())
@@ -1123,7 +1140,32 @@
              }
          }
          f(&state.symbols);
-@@ -1411,7 +1987,12 @@
+@@ -1390,10 +1979,23 @@
+     fn bpe_chunk<F: FnMut(&[TokenId])>(&self, state: &mut EncodeState, chunk: &str, f: &mut F) {
+         state.symbols.clear();
+         self.init_symbols(chunk, false, &mut state.symbols);
+-        bpe_merge_symbols_ranked(&self.merges, &mut state.symbols);
++        self.merge_cold_symbols(&mut state.symbols);
+         f(&state.symbols);
+     }
+ 
++    fn merge_cold_symbols(&self, symbols: &mut Vec<TokenId>) {
++        if (2..=MAX_FRONTIER).contains(&symbols.len())
++            && let Some(graph) = self.graph.as_ref()
++        {
++            let kept = graph.merge(
++                symbols, None,
++            );
++            symbols.truncate(kept);
++        } else {
++            bpe_merge_symbols_ranked(&self.merges, symbols);
++        }
++    }
++
+     /// Character init: each char's vocab piece, or its UTF-8 bytes through
+     /// byte fallback. In raw mode spaces initialize as the ▁ marker.
+     #[inline]
+@@ -1411,7 +2013,12 @@
              }
              let mut buf = [0u8; 4];
              let ch_bytes = ch.encode_utf8(&mut buf).as_bytes();
@@ -1139,11 +1181,241 @@
                  for &b in ch_bytes {
 --- a/src/load_tokenizer/hf.rs
 +++ b/src/load_tokenizer/hf.rs
-@@ -396,6 +396,7 @@
+@@ -396,6 +396,8 @@
      extend_vocab_with_added_tokens(&mut vocab, &tj.added_tokens);
  
      let mut model = SentencePieceBPE {
 +        scalar_ids: Vec::new(),
++        graph: None,
          merges,
          vocab,
          vocab_inv,
+--- a/src/bpe/mod.rs
++++ b/src/bpe/mod.rs
+@@ -1,3 +1,4 @@
++pub(crate) mod rank_frontier;
+ pub(crate) mod pretoken_cache;
+ pub mod sentencepiece;
+ pub mod tiktoken;
+--- /dev/null
++++ b/src/bpe/rank_frontier.rs
+@@ -0,0 +1,219 @@
++//! Exact left-indexed ranked adjacency and short-unit merge frontier.
++
++use crate::token::TokenId;
++
++pub(crate) const MAX_FRONTIER: usize = 32;
++const EMPTY_EDGE: u64 = u64::MAX;
++const FIELD_BITS: u32 = 20;
++const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
++const TINY_ROW: u64 = 1 << 63;
++const HASH_ROW: u64 = TINY_ROW | (1 << 62);
++const TINY_ROW_MAX: usize = 5;
++
++pub(crate) struct RankGraph {
++    rows: Box<[u64]>,
++    edges: Box<[u64]>,
++}
++
++impl RankGraph {
++    pub(crate) fn build(
++        vocab_size: usize,
++        merges: &[(u64, TokenId)],
++    ) -> Option<Self> {
++        if vocab_size > (1 << FIELD_BITS) {
++            return None;
++        }
++        // Ordered traversal preserves the first occurrence of a repeated
++        // pair in both tiny rows and linear probing chains.
++        let mut degree = vec![0usize; vocab_size];
++        for (ordinal, &(key, output)) in merges.iter().enumerate() {
++            let rank = u32::try_from(ordinal).ok()?;
++            let (left, right) = ((key >> 32) as usize, key as u32 as usize);
++            if left >= vocab_size || right >= vocab_size || output.0 as usize >= vocab_size
++                || u64::from(rank) > FIELD_MASK
++            {
++                return None;
++            }
++            degree[left] += 1;
++        }
++        let mut rows = vec![EMPTY_EDGE; vocab_size].into_boxed_slice();
++        let mut size = 0usize;
++        for (left, &n) in degree.iter().enumerate() {
++            let base = u64::from(u32::try_from(size).ok()?);
++            match n {
++                0 | 1 => (),
++                2..=TINY_ROW_MAX => {
++                    rows[left] = TINY_ROW | ((n as u64) << 32) | base;
++                    size += n;
++                }
++                _ => {
++                    let width = n.checked_mul(2)?.checked_next_power_of_two()?;
++                    let shift = 32u32.checked_sub(width.trailing_zeros())?;
++                    rows[left] = HASH_ROW | (u64::from(shift) << 32) | base;
++                    size += width;
++                }
++            }
++        }
++        u32::try_from(size).ok()?;
++        let mut edges = vec![EMPTY_EDGE; size].into_boxed_slice();
++        let mut short_positions = vec![0u8; vocab_size];
++        for (ordinal, &(key, output)) in merges.iter().enumerate() {
++            let rank = u32::try_from(ordinal).ok()?;
++            let (left, right) = ((key >> 32) as usize, key as u32);
++            let edge = (u64::from(rank) << (2 * FIELD_BITS))
++                | (u64::from(right) << FIELD_BITS) | u64::from(output.0);
++            let row = rows[left];
++            let base = row as u32 as usize;
++            match degree[left] {
++                1 => rows[left] = edge,
++                2..=TINY_ROW_MAX => {
++                    let pos = &mut short_positions[left];
++                    edges[base + usize::from(*pos)] = edge;
++                    *pos += 1;
++                }
++                _ => {
++                    let shift = ((row >> 32) & 0xff) as u32;
++                    let mask = (u32::MAX >> shift) as usize;
++                    let mut index = Self::hash(right, shift);
++                    while edges[base + index] != EMPTY_EDGE {
++                        index = (index + 1) & mask;
++                    }
++                    edges[base + index] = edge;
++                }
++            }
++        }
++        Some(Self { rows, edges })
++    }
++
++    #[inline(always)]
++    fn hash(right: u32, shift: u32) -> usize {
++        (right.wrapping_mul(0x9e37_79b9) >> shift) as usize
++    }
++
++    #[inline(always)]
++    fn right(edge: u64) -> u32 {
++        ((edge >> FIELD_BITS) & FIELD_MASK) as u32
++    }
++
++    #[inline(always)]
++    fn unpack(edge: u64) -> u64 {
++        ((edge >> (2 * FIELD_BITS)) << 32) | (edge & FIELD_MASK)
++    }
++
++    #[inline(always)]
++    fn find(
++        &self,
++        left: TokenId,
++        right: TokenId,
++    ) -> u64 {
++        let row = self.rows.get(left.0 as usize).copied().unwrap_or(EMPTY_EDGE);
++        let class = if row == EMPTY_EDGE { 0 } else if row < TINY_ROW { 1 }
++            else if row < HASH_ROW { 2 } else { 3 };
++        match class {
++            0 => EMPTY_EDGE,
++            1 if Self::right(row) == right.0 => Self::unpack(row),
++            1 => EMPTY_EDGE,
++            2 => {
++                let base = row as u32 as usize;
++                let count = ((row >> 32) & 0xff) as usize;
++                // SAFETY: the builder reserves exactly count entries
++                // starting at base before inserting this row.
++                for &edge in unsafe { self.edges.get_unchecked(base..base + count) } {
++                    if Self::right(edge) == right.0 {
++                        return Self::unpack(edge);
++                    }
++                }
++                EMPTY_EDGE
++            }
++            _ => {
++                let base = row as u32 as usize;
++                let shift = ((row >> 32) & 0xff) as u32;
++                let mask = (u32::MAX >> shift) as usize;
++                let mut index = Self::hash(right.0, shift);
++                loop {
++                    // SAFETY: index is masked to the reserved row width.
++                    // At most half the row is used, so a miss stops.
++                    let edge = unsafe { *self.edges.get_unchecked(base + index) };
++                    if edge == EMPTY_EDGE {
++                        return EMPTY_EDGE;
++                    }
++                    if Self::right(edge) == right.0 {
++                        return Self::unpack(edge);
++                    }
++                    index = (index + 1) & mask;
++                }
++            }
++        }
++    }
++
++    pub(crate) fn merge(
++        &self,
++        symbols: &mut [TokenId],
++        initial: Option<&[u64]>,
++    ) -> usize {
++        let len = symbols.len();
++        debug_assert!((1..=MAX_FRONTIER).contains(&len));
++        debug_assert!(initial.is_none_or(|pairs| pairs.len() == len - 1));
++        let mut next = [0u8; MAX_FRONTIER];
++        let mut prev = [0u8; MAX_FRONTIER];
++        let mut edges = [EMPTY_EDGE; MAX_FRONTIER];
++        let mut live = 0u32;
++        for index in 0..len {
++            next[index] = (index + 1) as u8;
++            prev[index] = (index as u8).wrapping_sub(1);
++        }
++        if let Some(initial) = initial {
++            for (index, &edge) in initial.iter().enumerate() {
++                edges[index] = edge;
++                live |= u32::from(edge != EMPTY_EDGE) << index;
++            }
++        } else {
++            for index in 0..len - 1 {
++                let edge = self.find(symbols[index], symbols[index + 1]);
++                edges[index] = edge;
++                live |= u32::from(edge != EMPTY_EDGE) << index;
++            }
++        }
++        while live != 0 {
++            let mut candidates = live;
++            let mut best_rank = u32::MAX;
++            let mut best_pos = 0;
++            while candidates != 0 {
++                let index = candidates.trailing_zeros() as usize;
++                candidates &= candidates - 1;
++                let rank = (edges[index] >> 32) as u32;
++                if rank < best_rank {
++                    best_rank = rank;
++                    best_pos = index;
++                }
++            }
++            let token = TokenId(edges[best_pos] as u32);
++            symbols[best_pos] = token;
++            let dead = usize::from(next[best_pos]);
++            let right = usize::from(next[dead]);
++            let left = usize::from(prev[best_pos]);
++            next[best_pos] = right as u8;
++            live &= !((1 << dead) | (1 << best_pos));
++            if right < len {
++                prev[right] = best_pos as u8;
++                let edge = self.find(token, symbols[right]);
++                edges[best_pos] = edge;
++                live |= u32::from(edge != EMPTY_EDGE) << best_pos;
++            }
++            if left < len {
++                let edge = self.find(symbols[left], token);
++                edges[left] = edge;
++                live = (live & !(1 << left)) | (u32::from(edge != EMPTY_EDGE) << left);
++            }
++        }
++
++        let mut write = 0;
++        let mut index = 0;
++        while index < len {
++            symbols[write] = symbols[index];
++            write += 1;
++            index = usize::from(next[index]);
++        }
++        write
++    }
++}

@@ -4,6 +4,7 @@ use crate::bpe::sentencepiece::{AddedTokenSpec, NUM_SPLIT_BYTES, NormOp, Scanner
 use crate::bpe::{SentencePieceBPE, ranked_merge_key};
 use crate::load_tokenizer::hf::{HfTokenizer, load_hf_slice};
 use crate::token::TokenId;
+use crate::bpe::rank_frontier::RankGraph;
 use eyre::{Result, ensure, eyre};
 use memchr::memmem::{find, rfind};
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -60,7 +61,6 @@ struct ModelHeader {
 }
 
 type Vocabulary<'a> = FxHashMap<Spelling<'a>, u32>;
-type Merges<'a> = Vec<[Spelling<'a>; 2]>;
 type Ranked = FxHashMap<u64, (TokenId, u32)>;
 
 pub(super) fn load_gemma(source: &[u8]) -> Result<SentencePieceBPE> {
@@ -79,7 +79,7 @@ fn json_prefix(bytes: &[u8]) -> Vec<u8> {
     closed
 }
 
-fn split_asset(source: &[u8]) -> Result<(Rules, Vocabulary<'_>, Merges<'_>)> {
+fn split_asset(source: &[u8]) -> Result<(Rules, Vocabulary<'_>, &[u8])> {
     const MODEL: &[u8] = b",\n  \"model\": ";
     const VOCAB: &[u8] = b",\n    \"vocab\": ";
     const MERGES: &[u8] = b",\n    \"merges\": ";
@@ -113,11 +113,8 @@ fn split_asset(source: &[u8]) -> Result<(Rules, Vocabulary<'_>, Merges<'_>)> {
             }),
         "Unexpected Gemma split, normalization or added tokens",
     );
-    std::thread::scope(|scope| {
-        let vocab = scope.spawn(|| sonic_rs::from_slice(&source[vocab_start..merges]));
-        let merges = sonic_rs::from_slice(&source[merges_start..end])?;
-        Ok((rules, vocab.join().expect("Gemma vocabulary parser")?, merges))
-    })
+    let vocab = sonic_rs::from_slice(&source[vocab_start..merges])?;
+    Ok((rules, vocab, &source[merges_start..end]))
 }
 
 fn byte_token(spelling: &str) -> Option<u8> {
@@ -161,68 +158,102 @@ fn compile_initials(
     Ok((scalar, inverse, fallback, scanner))
 }
 
-fn rank_merges<'a>(vocab: &Vocabulary<'a>, merges: &Merges<'a>) -> Result<Ranked> {
-    fn resolve<'a>(
-        vocab: &Vocabulary<'a>,
-        output: &mut [(u64, TokenId)],
-        merges: &[[Spelling<'a>; 2]],
-    ) -> Result<()> {
-        let mut spelling = String::new();
-        for (out, [first, second]) in output.iter_mut().zip(merges) {
-            let prev = vocab.get(first).ok_or_else(|| eyre!("unknown first Gemma merge token"))?;
-            let next = vocab.get(second).ok_or_else(|| eyre!("unknown second Gemma merge token"))?;
-            spelling.clear();
-            spelling.push_str(&first.0);
-            spelling.push_str(&second.0);
-            ensure!(
-                byte_token(&first.0).is_none()
-                    && byte_token(&second.0).is_none()
-                    && byte_token(&spelling).is_none(),
-                "Gemma merge mentions a fallback spelling",
-            );
-            // Cow::Borrowed is temporary, and the map can shorten the
-            // borrow lifetime for the lookup.
-            let combined = vocab.get(&Spelling(Cow::Borrowed(&spelling)))
-                .ok_or_else(|| eyre!("unknown Gemma merge result"))?;
-            *out = (ranked_merge_key(TokenId(*prev), TokenId(*next)), TokenId(*combined));
-        }
-        Ok(())
-    }
-
-    ensure!(!merges.is_empty(), "missing Gemma merge table");
-    let workers = std::thread::available_parallelism().map_or(1, |cpus| cpus.get())
-        .saturating_sub(1).clamp(1, 4);
-    let size = merges.len().div_ceil(workers);
-    let mut ordered = vec![(0, TokenId(0)); merges.len()];
-    if workers == 1 {
-        resolve(vocab, &mut ordered, merges)?;
+// The pretty format has one JSON string per line. All escaped strings
+// use the real JSON parser. Unsupported layouts fall back to load_hf_slice.
+fn merge_piece<'a>(slice: &mut &'a [u8], comma: bool) -> Result<Spelling<'a>> {
+    let line = slice.strip_prefix(b"        ").ok_or_else(|| eyre!("merge indent"))?;
+    let end = memchr::memchr(b'\n', line).ok_or_else(|| eyre!("merge newline"))?;
+    *slice = &line[end + 1..];
+    let line = if comma {
+        line[..end].strip_suffix(b",").ok_or_else(|| eyre!("merge comma"))?
+    } else { &line[..end] };
+    let inner = line.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\""))
+        .ok_or_else(|| eyre!("merge quotes"))?;
+    if inner.iter().all(|&ch| ch >= 32 && ch != b'\\' && ch != b'"') {
+        Ok(Spelling(Cow::Borrowed(std::str::from_utf8(inner)?)))
     } else {
-        std::thread::scope(|scope| {
-            let tasks: Vec<_> = ordered.chunks_mut(size).zip(merges.chunks(size))
-                .map(|(output, merges)| scope.spawn(move || resolve(vocab, output, merges)))
-                .collect();
-            for task in tasks {
-                task.join().expect("Gemma merge resolver")?;
-            }
-            Ok::<_, eyre::Report>(())
-        })?;
+        Ok(Spelling(Cow::Owned(sonic_rs::from_slice::<String>(line)?)))
     }
-    let mut ranked = Ranked::with_capacity_and_hasher(merges.len(), FxBuildHasher);
-    for (rank, (key, merged)) in ordered.into_iter().enumerate() {
-        ranked.entry(key).or_insert((merged, rank as u32));
+}
+
+fn resolve_shard(vocab: &Vocabulary<'_>, mut bytes: &[u8]) -> Result<Vec<(u64, TokenId)>> {
+    let mut edges = Vec::with_capacity(bytes.len() / 50);
+    let mut spelling = String::new();
+    loop {
+        bytes = bytes.strip_prefix(b"\n      [\n").ok_or_else(|| eyre!("merge start"))?;
+        let first = merge_piece(&mut bytes, true)?;
+        let second = merge_piece(&mut bytes, false)?;
+        bytes = bytes.strip_prefix(b"      ]").ok_or_else(|| eyre!("merge end"))?;
+        let prev = vocab.get(&first).ok_or_else(|| eyre!("unknown first Gemma merge token"))?;
+        let next = vocab.get(&second).ok_or_else(|| eyre!("unknown second Gemma merge token"))?;
+        spelling.clear();
+        spelling.push_str(&first.0);
+        spelling.push_str(&second.0);
+        ensure!(
+            byte_token(&first.0).is_none()
+                && byte_token(&second.0).is_none()
+                && byte_token(&spelling).is_none(),
+            "Gemma merge mentions a fallback spelling",
+        );
+        // Cow::Borrowed is temporary, and the map can shorten the
+        // borrow lifetime for the lookup.
+        let combined = vocab.get(&Spelling(Cow::Borrowed(&spelling)))
+            .ok_or_else(|| eyre!("unknown Gemma merge result"))?;
+        edges.push((ranked_merge_key(TokenId(*prev), TokenId(*next)), TokenId(*combined)));
+        if bytes.is_empty() { break; }
+        bytes = bytes.strip_prefix(b",").ok_or_else(|| eyre!("merge delimiter"))?;
     }
-    Ok(ranked)
+    Ok(edges)
+}
+
+fn rank_merges(vocab: &Vocabulary<'_>, json: &[u8]) -> Result<(Ranked, Option<RankGraph>)> {
+    let body = json.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"\n    ]"))
+        .ok_or_else(|| eyre!("merge array"))?;
+    let workers = std::thread::available_parallelism().map_or(1, usize::from)
+        .saturating_sub(1).clamp(1, 8).min(1 + body.len() / 1_000_000);
+    let shards = std::thread::scope(|scope| {
+        let mut start = 0;
+        let mut tasks = Vec::new();
+        for lane in 1..workers {
+            let target = (body.len() / workers * lane).max(start);
+            let Some(n) = find(&body[target..], b",\n      [\n") else { break };
+            let comma = target + n;
+            let part = &body[start..comma];
+            tasks.push(scope.spawn(move || resolve_shard(vocab, part)));
+            start = comma + 1;
+        }
+        let tail = resolve_shard(vocab, &body[start..])?;
+        let mut parts = Vec::with_capacity(workers);
+        for task in tasks {
+            parts.push(task.join().expect("merge shard")?);
+        }
+        parts.push(tail);
+        Ok::<_, eyre::Report>(parts)
+    })?;
+    let mut ordered = Vec::with_capacity(shards.iter().map(Vec::len).sum());
+    for mut part in shards { ordered.append(&mut part); }
+    // Build the short-span graph and general fallback from the same
+    // source-ordered edges. Both include the first rank of duplicate pairs.
+    std::thread::scope(|scope| {
+        let graph = scope.spawn(|| RankGraph::build(vocab.len(), &ordered));
+        let mut ranked = Ranked::with_capacity_and_hasher(ordered.len(), FxBuildHasher);
+        for (rank, &(key, merged)) in ordered.iter().enumerate() {
+            ranked.entry(key).or_insert((merged, u32::try_from(rank)?));
+        }
+        Ok((ranked, graph.join().expect("rank graph")))
+    })
 }
 
 fn load_pretty_gemma(source: &[u8]) -> Result<SentencePieceBPE> {
     let (rules, vocabulary, merges) = split_asset(source)?;
-    let (ranked, (scalar_ids, vocab_inv, byte_fallback_ids, scanner)) = std::thread::scope(|scope| {
+    let ((ranked, graph), (scalar_ids, vocab_inv, byte_fallback_ids, scanner)) = std::thread::scope(|scope| {
         let decoded = scope.spawn(|| compile_initials(&vocabulary));
-        let ranked = rank_merges(&vocabulary, &merges)?;
+        let ranked = rank_merges(&vocabulary, merges)?;
         Ok::<_, eyre::Report>((ranked, decoded.join().expect("Gemma vocabulary decoder")?))
     })?;
     let mut model = SentencePieceBPE {
         merges: ranked,
+        graph,
         scalar_ids,
         vocab: Vec::new(),
         vocab_inv,
