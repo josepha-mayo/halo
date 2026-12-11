@@ -1,0 +1,143 @@
+{
+  "screen": {
+    "times": {
+      "prior": [
+        0.464,
+        0.458
+      ],
+      "next": [
+        0.426,
+        0.437
+      ]
+    },
+    "score": true,
+    "ordered_digest": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+    "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62"
+  },
+  "official_result": {
+    "stock_s": 25.903,
+    "candidate_s": 0.434,
+    "repeats": 3,
+    "speedup": 59.680204691027576,
+    "samples_s": {
+      "base": [
+        25.684,
+        26.281,
+        25.903
+      ],
+      "head": [
+        0.443,
+        0.431,
+        0.434
+      ]
+    }
+  },
+  "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+  "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+  "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+  "rows": 100000,
+  "token_ids": 103997880,
+  "job": {
+    "id": "6b1c37dccc12545d6561c8ef",
+    "stage": "COMPLETED",
+    "created_at": "2026-12-11T17:50:20.024Z",
+    "finished_at": "2026-12-11T17:56:25.125Z",
+    "flavor": "rtx-pro-6000",
+    "url": "https://huggingface.co/jobs/josephmayo/6b1c37dccc12545d6561c8ef",
+    "observed_elapsed_s": 365.101,
+    "cost_upper_estimate_usd": 0.32083333333333336
+  },
+  "stock_commit": "f954f04cc568610049f7ce008da531ad5d620661",
+  "measured_commit": "a101d2aea1256ab3504c65e736d3c06d3f22f0d9",
+  "image": "public.ecr.aws/whitecircle/halo:blackwell-1.3.0",
+  "launches": [
+    {
+      "launch": "base-1",
+      "arm": "base",
+      "warmup": false,
+      "commit": "f954f04cc568610049f7ce008da531ad5d620661",
+      "tokenize_s": 25.684,
+      "cpu_seconds": 300.907,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "launch": "base-2",
+      "arm": "base",
+      "warmup": false,
+      "commit": "f954f04cc568610049f7ce008da531ad5d620661",
+      "tokenize_s": 26.281,
+      "cpu_seconds": 306.215,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "launch": "base-3",
+      "arm": "base",
+      "warmup": false,
+      "commit": "f954f04cc568610049f7ce008da531ad5d620661",
+      "tokenize_s": 25.903,
+      "cpu_seconds": 303.187,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "launch": "warm-up-base",
+      "arm": "base",
+      "warmup": true,
+      "commit": "f954f04cc568610049f7ce008da531ad5d620661",
+      "tokenize_s": 25.989,
+      "cpu_seconds": 300.798,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "launch": "head-1",
+      "arm": "head",
+      "warmup": false,
+      "commit": "a101d2aea1256ab3504c65e736d3c06d3f22f0d9",
+      "tokenize_s": 0.443,
+      "cpu_seconds": 4.329,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "launch": "head-2",
+      "arm": "head",
+      "warmup": false,
+      "commit": "a101d2aea1256ab3504c65e736d3c06d3f22f0d9",
+      "tokenize_s": 0.431,
+      "cpu_seconds": 4.258,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "launch": "head-3",
+      "arm": "head",
+      "warmup": false,
+      "commit": "a101d2aea1256ab3504c65e736d3c06d3f22f0d9",
+      "tokenize_s": 0.434,
+      "cpu_seconds": 4.362,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    {
+      "launch": "warm-up-head",
+      "arm": "head",
+      "warmup": true,
+      "commit": "a101d2aea1256ab3504c65e736d3c06d3f22f0d9",
+      "tokenize_s": 0.437,
+      "cpu_seconds": 4.285,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "input_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    }
+  ]
+}

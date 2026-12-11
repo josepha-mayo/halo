@@ -7,7 +7,7 @@ import tempfile
 import threading
 import traceback
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
 from glob import has_magic
@@ -628,6 +628,7 @@ def _pack_staged_groups(
     storage: mmap | None = None,
     shared_text: pa.ChunkedArray | None = None,
     release: Connection | None = None,
+    on_outputs_ready: Callable[[list[Path]], None] | None = None,
 ) -> tuple[int, list[Path]]:
     """Start small groups of workers concurrently, then dispatch on completion."""
     context = multiprocessing.get_context("fork")
@@ -681,6 +682,10 @@ def _pack_staged_groups(
                 slots[pipe] = next_task[0].slot
         if isinstance(encoder, QwenRawTextEncoder):
             encoder.finish_stock_requests()
+        if on_outputs_ready is not None and outputs:
+            # Every worker result was acknowledged after its Arrow writer
+            # closed. Read the ordered shards while the family exits.
+            on_outputs_ready(outputs)
     except BaseException:
         for process in families:
             _stop_packing_family(process)
@@ -693,6 +698,10 @@ def _pack_staged_groups(
             process.join()
             process.close()
     return accepted, outputs
+
+
+def _materialize_tokenized_shards(outputs: list[Path]) -> Dataset:
+    return Dataset(concat_tables([MemoryMappedTable.from_file(str(path)) for path in outputs]))
 
 
 def tokenize_arrow_text(
@@ -721,6 +730,12 @@ def tokenize_arrow_text(
         return None
     workers = min(workers, (len(dataset) + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS)
     staging = tempfile.mkdtemp(prefix="tokenized-", dir=scratch)
+    result: Dataset | None = None
+
+    def materialize_before_join(outputs: list[Path]) -> None:
+        nonlocal result
+        result = _materialize_tokenized_shards(outputs)
+
     with ExitStack() as stack:
         staged = None
         if type(encoder) is DeferredQwenTokenizer:
@@ -748,7 +763,7 @@ def tokenize_arrow_text(
         if staged is not None:
             encoder.prepare_for_fork()
             workers = min(workers, MAX_TEXT_SLOTS - 1)
-            _, outputs = _pack_staged_groups(
+            _pack_staged_groups(
                 staged.groups,
                 encoder,
                 eos_id,
@@ -757,9 +772,9 @@ def tokenize_arrow_text(
                 workers,
                 storage=staged.storage,
                 release=staged.release,
+                on_outputs_ready=materialize_before_join,
             )
-            if not outputs:
-                return None
+            return result
         else:
             if isinstance(source, _FlatTextTable) and source._source is not None:
                 source.install(source._decode(config.text_field, encoder.prepare_for_fork))
@@ -769,7 +784,7 @@ def tokenize_arrow_text(
                 (start, min(PACK_BATCH_ROWS, len(text) - start)) for start in range(0, len(text), PACK_BATCH_ROWS)
             )
             _, outputs = _pack_staged_groups(groups, encoder, eos_id, None, staging, workers, shared_text=text)
-    return Dataset(concat_tables([MemoryMappedTable.from_file(str(p)) for p in outputs]))
+    return _materialize_tokenized_shards(outputs)
 
 
 def stream_packed_text(
