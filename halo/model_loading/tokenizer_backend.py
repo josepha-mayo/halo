@@ -12,9 +12,13 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+import tokenizers
+import transformers
 from tokenizers import Regex, Tokenizer, decoders, pre_tokenizers
 from transformers import AddedToken, Qwen2Tokenizer
 from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
+
+from halo.model_loading._canonical_bpe import verified
 
 if TYPE_CHECKING:
     import numpy as np
@@ -197,8 +201,8 @@ def _qwen_raw_text_runtime_supported() -> bool:
     return (
         gigatoken is not None
         and version("gigatoken") == "0.9.0"
-        and version("tokenizers") == "0.23.1"
-        and version("transformers") == "5.24.1"
+        and tokenizers.__version__ == "0.23.1"
+        and transformers.__version__ == "5.24.1"
     )
 
 
@@ -217,7 +221,7 @@ def read_local_qwen_tokenizer_files(model_path: str) -> tuple[Path, bytes, dict[
         files = {}
         for name, digest in _QWEN3_TOKENIZER_FILES.items():
             data = (root / name).read_bytes()
-            if hashlib.sha256(data).hexdigest() != digest:
+            if not verified(data, digest):
                 return None
             files[name] = data
     except OSError:

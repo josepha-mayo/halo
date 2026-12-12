@@ -270,14 +270,66 @@ fn load_raw_qwen(source: &[u8], audited_reachable: bool, parallel: bool) -> Resu
 #[pyclass]
 struct ArrowTokenizer {
     tokenizer: Tokenizer,
+    plain_scratch: Vec<u8>,
 }
 
 #[pymethods]
 impl ArrowTokenizer {
     #[new]
     #[pyo3(signature=(source, audited_reachable=false, parallel=false))]
-    fn new(source: &[u8], audited_reachable: bool, parallel: bool) -> PyResult<Self> {
-        Ok(Self { tokenizer: load_raw_qwen(source, audited_reachable, parallel).map_err(|error| PyValueError::new_err(error.to_string()))? })
+    fn new(py: Python<'_>, source: PyBackedBytes, audited_reachable: bool, parallel: bool) -> PyResult<Self> {
+        Ok(Self { plain_scratch: Vec::new(), tokenizer: py.detach(|| load_raw_qwen(&source, audited_reachable, parallel)).map_err(|error| PyValueError::new_err(error.to_string()))? })
+    }
+
+    fn copy_worker(&self, py: Python<'_>) -> Self {
+        Self { plain_scratch: Vec::new(), tokenizer: py.detach(|| self.tokenizer.halo_worker_clone()) }
+    }
+
+    /// A PLAIN page needs neither an intermediate Arrow text column nor a bounds table.
+    /// A declined page releases its provisional outputs before Arrow retries the page.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_fused<'py>(
+        &mut self, py: Python<'py>, source: PyBackedBytes, rows: usize, nullable: bool,
+        expanded: usize, rules: &StockRules, eos: u32, blocked: PyBackedBytes,
+    ) -> PyResult<Option<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<u32>>)>> {
+        let guard: &[u8; 8192] = blocked.as_ref().try_into()
+            .map_err(|_| PyValueError::new_err("Invalid eligibility bitmap"))?;
+        if rows > 1_000_000 || expanded > 32 * 1024 * 1024 || i32::try_from(eos).is_err() {
+            return Ok(None);
+        }
+        let page = py.detach(|| -> Result<_> {
+            let mut offsets = Vec::with_capacity(rows + 1);
+            let mut ids = Vec::with_capacity(expanded / 4);
+            offsets.push(0);
+            let tokenizer = &mut self.tokenizer;
+            crate::halo_parquet_plain::stream_page(
+                &source, rows, nullable, expanded, &mut self.plain_scratch, |text| {
+                    if text.is_empty() { return Ok(()); }
+                    let bytes = text.as_bytes();
+                    let span = [0i64, bytes.len() as i64];
+                    let mut hazard = 0i64;
+                    // SAFETY: the routing call reads a validated UTF-8 slice, one
+                    // two-coordinate span, and a full BMP bitmap. It writes one flag.
+                    let routed = unsafe {
+                        halo_route_qwen_span_hazards(
+                            bytes.as_ptr(), bytes.len(), span.as_ptr(), 1, guard.as_ptr(), &mut hazard,
+                        )
+                    };
+                    if routed == 0 {
+                        rules.encode(tokenizer, text, &mut ids, usize::MAX);
+                    } else if hazard != 0 {
+                        rules.encode_fragments(tokenizer, text, hazard as usize - 1, guard, &mut ids);
+                    } else {
+                        tokenizer.encode_halo_qwen_prefix(bytes, &mut ids, usize::MAX);
+                    }
+                    ids.push(eos);
+                    offsets.push(i32::try_from(ids.len())?);
+                    Ok(())
+                },
+            )?;
+            Ok((offsets, ids))
+        });
+        Ok(page.ok().map(|(offsets, ids)| (offsets.into_pyarray(py), ids.into_pyarray(py))))
     }
 
     fn seed_equivalent(&self) -> bool {
@@ -512,6 +564,11 @@ impl ArrowTokenizer {
         Ok(())
     }
 
+}
+
+unsafe extern "C" {
+    fn halo_route_qwen_span_hazards(src: *const u8, size: usize, bounds: *const i64,
+                                    rows: usize, blocked: *const u8, out: *mut i64) -> i32;
 }
 
 #[pymodule]

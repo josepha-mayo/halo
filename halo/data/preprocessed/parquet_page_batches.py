@@ -7,6 +7,7 @@ from functools import partial
 from struct import pack
 from threading import Event
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -292,3 +293,48 @@ def parallel_text_batches(
         return None
     view, column, nullable, dictionary, frames = plan
     return _decode_windows(view, column, nullable, dictionary, frames, workers, during_read)
+
+
+def identity_dictionary(view, dictionary, page, nullable):
+    """Check that the dictionary itself is the ordered, all-present text stream."""
+    if dictionary is None or page.encoding not in (2, 8) or not 0 < page.rows <= 65536:
+        return False
+    try:
+        meta, payload = _read_struct(view, page.offset)
+        if meta[1] != 0 or meta[2] > 1 << 20 or (nullable and meta[5].get(3) != 3):
+            return False
+        header, _ = _read_struct(view, dictionary.offset)
+        if header[7][1] != page.rows or header[7][2] != 0:
+            return False
+        data = pa.decompress(view[payload : page.end], decompressed_size=meta[2], codec="snappy").to_pybytes()
+        cursor = 0
+        if nullable:
+            length = int.from_bytes(data[:4], "little")
+            run, cursor = _read_varint(data, 4)
+            if run != page.rows * 2 or data[cursor] != 1 or cursor + 1 != length + 4:
+                return False
+            cursor += 1
+        width = data[cursor]
+        if not 1 <= width <= 16 or page.rows > 1 << width:
+            return False
+        cursor += 1
+        row = 0
+        while row < page.rows:
+            run, cursor = _read_varint(data, cursor)
+            groups = run >> 1
+            if not run & 1 or not 0 < groups <= (page.rows - row + 7) // 8:
+                return False
+            stop = cursor + groups * width
+            if stop > len(data):
+                return False
+            raw = np.frombuffer(data, dtype=np.uint8, count=stop - cursor, offset=cursor)
+            bits = np.unpackbits(raw, bitorder="little").reshape(-1, width)
+            count = min(page.rows - row, len(bits))
+            expected = np.arange(row, row + count, dtype=np.uint32)
+            if not np.array_equal(bits[:count] @ (1 << np.arange(width, dtype=np.uint32)), expected):
+                return False
+            row += count
+            cursor = stop
+        return cursor == len(data)
+    except (IndexError, KeyError, ValueError, OSError, pa.ArrowInvalid):
+        return False

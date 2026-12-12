@@ -26,6 +26,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import xxhash
 from datasets import Dataset
+from datasets.fingerprint import Hasher
 from datasets.table import InMemoryTable, MemoryMappedTable, concat_tables
 
 from halo.data.pipeline.coordinated_map import (
@@ -36,7 +37,12 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.parquet_page_batches import MappedTextParquet, parallel_text_batches
+from halo.data.preprocessed.parquet_page_batches import (
+    MappedTextParquet,
+    _read_struct,
+    identity_dictionary,
+    parallel_text_batches,
+)
 from halo.data.preprocessed.parquet_text_spans import (
     ParquetTextPage,
     TextGroup,
@@ -46,6 +52,7 @@ from halo.data.preprocessed.parquet_text_spans import (
     share_span_text,
     span_group_to_arrow,
 )
+from halo.data.preprocessed.qwen_pretokenizer import QwenPretokenizerFallback
 from halo.data.preprocessed.qwen_stock_worker import DeferredQwenTokenizer, start_qwen_split_tokenizers
 from halo.data.preprocessed.stream_encoded_lists import (
     encode_arrow_documents,
@@ -66,7 +73,7 @@ from halo.data.sources.paths import parse_dataset_source
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.hardware import available_cpu_count
 from halo.model_loading._native_arrow.backend import ArrowTokenizer
-from halo.model_loading._native_arrow.routing import route_stock
+from halo.model_loading._native_arrow.routing import qwen_span_hazard_bitmap, route_stock
 from halo.model_loading.tokenizer_backend import QwenRawTextEncoder
 
 logger = logging.getLogger(__name__)
@@ -148,6 +155,48 @@ class _FlatTextTable(InMemoryTable):
         return self.__dict__[name]
 
 
+class ParquetTextDataset(Dataset):
+    """Resolve the mapped file's content fingerprint when a consumer needs it."""
+
+    @classmethod
+    def from_text_table(cls, table: _FlatTextTable, data: pa.Buffer) -> "ParquetTextDataset":
+        dataset = cls(table, fingerprint="parquet", split="train")
+        dataset._fingerprint_input = data
+        del dataset.__dict__["_fingerprint"]
+        return dataset
+
+    @property
+    def _fingerprint(self):
+        state = self.__dict__
+        if "_fingerprint" in state:
+            return state["_fingerprint"]
+        source = state.get("_fingerprint_input")
+        if source is None:
+            return state["_fingerprint"]
+
+        value = xxhash.xxh3_64_hexdigest(source)
+        # A format change may assign a fingerprint while the hash is running.
+        value = state.setdefault("_fingerprint", value)
+        state.pop("_fingerprint_input", None)
+        return value
+
+    @_fingerprint.setter
+    def _fingerprint(self, value):
+        self.__dict__["_fingerprint"] = value
+        self.__dict__.pop("_fingerprint_input", None)
+
+    def __getstate__(self):
+        fingerprint = self._fingerprint
+        state = self.__dict__.copy()
+        state["_fingerprint"] = fingerprint
+        return state
+
+    def save_to_disk(self, *args, **kwargs):
+        # Dataset.save_to_disk reads the fingerprint directly from __dict__.
+        self._fingerprint = self._fingerprint
+        return super().save_to_disk(*args, **kwargs)
+
+
 def load_flat_text_parquet(path: str) -> Dataset | None:
     """Load every column of a bounded, plain local text source directly into a regular HF Dataset."""
     source_type, _, filename = parse_dataset_source(path)
@@ -176,9 +225,8 @@ def load_flat_text_parquet(path: str) -> Dataset | None:
         # serialization of the decoded table. Every feature is a plain string.
         parquet.mapping.seek(0)
         source_bytes = parquet.mapping.read_buffer()
-        fingerprint = xxhash.xxh3_64_hexdigest(source_bytes)
         table = _FlatTextTable(source_bytes, schema, parquet.metadata.num_rows, workers)
-        return Dataset(table, fingerprint=fingerprint, split="train")
+        return ParquetTextDataset.from_text_table(table, source_bytes)
 
 
 def open_stream_parquet(path: str, config: PreprocessingConfig, test_size: float | None) -> pq.ParquetFile | None:
@@ -704,6 +752,84 @@ def _materialize_tokenized_shards(outputs: list[Path]) -> Dataset:
     return Dataset(concat_tables([MemoryMappedTable.from_file(str(path)) for path in outputs]))
 
 
+def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers):
+    """Decode and emit complete PLAIN rows in worker-local Snappy windows."""
+    guard = qwen_span_hazard_bitmap()
+    plan = parquet_text_pages(parquet, text_field, workers)
+    if plan is None or guard is None:
+        return None
+    pages = list(plan)
+    if not pages or workers < 2:
+        return None
+    state = threading.local()
+    mask_lock = threading.Lock()
+    ones = b""
+
+    def make_table(offsets, ids):
+        nonlocal ones
+        if len(ids) > len(ones):
+            with mask_lock:
+                if len(ids) > len(ones):
+                    ones = b"\x01" * (1 << (len(ids) - 1).bit_length())
+        tokens = pa.ListArray.from_arrays(offsets, pa.array(ids.view(np.int32)))
+        values = pa.Array.from_buffers(pa.int8(), len(ids), [None, pa.py_buffer(ones).slice(0, len(ids))])
+        mask = pa.ListArray.from_arrays(tokens.offsets, values)
+        return pa.table({"input_ids": tokens, "attention_mask": mask})
+
+    with start_qwen_split_tokenizers(asset, defer_native=True) as (encoder, metadata):
+        rules = encoder.native_stock_rules
+        if rules is None:
+            return None
+        eos = metadata.eos_token_id
+
+        def encode(index):
+            frame = pages[index]
+            page = frame.page
+            compressed = None
+            nullable = frame.nullable
+            view = memoryview(frame.mapped).cast("B")
+            if page.encoding == 0:
+                header, payload = _read_struct(view, page.offset)
+                if header[1] == 0 and (not frame.nullable or header[5][3] == 3) and header[2] <= 32 << 20:
+                    # A detached Rust call may only borrow immutable input.
+                    compressed = frame.mapped.slice(payload, page.end - payload).to_pybytes()
+            elif identity_dictionary(view, frame.dictionary, page, nullable):
+                header, payload = _read_struct(view, frame.dictionary.offset)
+                if header[2] <= 32 << 20:
+                    compressed = frame.mapped.slice(payload, frame.dictionary.end - payload).to_pybytes()
+                    nullable = False
+            decoded = frame.decode_with_arrow() if compressed is None else None
+            if not hasattr(state, "native"):
+                model.result()
+                state.native = encoder.arrow_encoder.copy_worker()
+            if compressed is not None:
+                result = state.native.encode_fused(compressed, page.rows, nullable, header[2], rules, eos, guard)
+                if result is not None:
+                    return index, make_table(*result)
+                decoded = frame.decode_with_arrow()
+            if not hasattr(state, "fallback"):
+                fallback = QwenRawTextEncoder(None)
+                fallback.arrow_encoder = state.native
+                fallback.use_stock_pretokenizer(QwenPretokenizerFallback(fallback, asset[2]["added_tokens_decoder"]))
+                state.fallback = fallback
+            return index, encode_arrow_documents(decoded.combine_chunks(), state.fallback, eos, None)
+
+        # Start dictionary pages first so Arrow can overlap model construction.
+        # Only completed tables enter output, in physical page order.
+        order = sorted(
+            range(len(pages)),
+            key=lambda i: (pages[i].page.encoding == 0, -pages[i].page.uncompressed),
+        )
+        tables = [None] * len(pages)
+        with ThreadPoolExecutor(max_workers=2) as startup, ThreadPoolExecutor(max_workers=workers) as pool:
+            fingerprint = startup.submit(getattr, dataset, "_fingerprint")
+            model = startup.submit(encoder.prepare)
+            for index, table in pool.map(encode, order):
+                tables[index] = table
+            key = Hasher.hash((fingerprint.result(), "qwen3-fused-pages-v1", text_field, eos))
+    return Dataset(pa.concat_tables(tables), fingerprint=key, split=dataset.split)
+
+
 def tokenize_arrow_text(
     dataset: Dataset, encoder: QwenRawTextEncoder | DeferredQwenTokenizer, config: PreprocessingConfig
 ) -> Dataset | None:
@@ -729,7 +855,6 @@ def tokenize_arrow_text(
     if source.schema.field(config.text_field).type not in (pa.string(), pa.large_string()):
         return None
     workers = min(workers, (len(dataset) + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS)
-    staging = tempfile.mkdtemp(prefix="tokenized-", dir=scratch)
     result: Dataset | None = None
 
     def materialize_before_join(outputs: list[Path]) -> None:
@@ -749,6 +874,11 @@ def tokenize_arrow_text(
                     and hasattr(ArrowTokenizer, "encode_stock_fragments")
                     and os.environ.get("HALO_QWEN_NATIVE_STOCK_FRAGMENTS", "1") == "1"
                 )
+                if include_hazards and hasattr(ArrowTokenizer, "encode_fused"):
+                    fused = _tokenize_fused_pages(parquet, config.text_field, dataset, encoder._asset, workers)
+                    if fused is not None:
+                        return fused
+                staging = tempfile.mkdtemp(prefix="tokenized-", dir=scratch)
                 staged = stack.enter_context(
                     stage_parquet_inputs(
                         parquet, config, staging, share_plain_pages=stage_spans, include_hazards=include_hazards
@@ -783,6 +913,7 @@ def tokenize_arrow_text(
             groups = (
                 (start, min(PACK_BATCH_ROWS, len(text) - start)) for start in range(0, len(text), PACK_BATCH_ROWS)
             )
+            staging = tempfile.mkdtemp(prefix="tokenized-", dir=scratch)
             _, outputs = _pack_staged_groups(groups, encoder, eos_id, None, staging, workers, shared_text=text)
     return _materialize_tokenized_shards(outputs)
 
