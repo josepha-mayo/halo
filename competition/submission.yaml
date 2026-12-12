@@ -1,9 +1,9 @@
 schema: 1
 track: opt-hf
 partner_tracks: []
-title: Accelerate Qwen Parquet decoding with AOCL Snappy
-description: Decode supported PLAIN Parquet pages with a faster Snappy implementation and retain the original
-  decoder as a fallback.
+title: Stream Qwen3 BPE directly from compressed Parquet pages
+description: Decode Snappy in bounded windows, encode complete documents with native BPE and emit ordered Arrow arrays
+  while verifying the pinned tokenizer in parallel.
 base_commit: f954f04cc568610049f7ce008da531ad5d620661
 run:
   command: python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16
@@ -15,21 +15,21 @@ result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
-  baseline: 4057176.1
-  value: 246059673.8
-  conditions: 'reference row qwen3-4b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
-    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per
-    side, 3 interleaved repeats per side, base f954f04cc568610049f7ce008da531ad5d620661, gain 60.6480 (+5964.80%):
-    the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0
-    (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch.
-    Seconds from launch to exit, the median base/head and the head''s warm-up launch: whole sample 40.5/14.9,
-    15.0. Seconds the head''s median saves in the clock and from launch to exit: whole sample 25.2/25.6. The
-    head''s warm-up launch in the clock over its measured median: whole sample 1.02. CPU seconds in the clock
-    per pinned CPU and second, the median base/head: whole sample 0.73/0.58 by process tree, 0.73/0.58 by cgroup.'
+  baseline: 4041511.5
+  value: 364678110.8
+  conditions: 'reference row qwen3-4b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
+    on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
+    per side, base f954f04cc568610049f7ce008da531ad5d620661, gain 90.2331 (+8923.31%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
+    head''s warm-up launch: whole sample 40.8/14.7, 14.7. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 25.4/26.1. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.61 by process tree, 0.73/0.61
+    by cgroup.'
   points:
   - label: whole sample
-    baseline: 4057176.1
-    value: 246059673.8
+    baseline: 4041511.5
+    value: 364678110.8
   seed: null
 optimization:
   category: tokenization
@@ -58,19 +58,19 @@ builds_on:
 - https://www.unicode.org/Public/17.0.0/ucd/DerivedAge.txt
 - https://www.unicode.org/Public/17.0.0/ucd/DerivedNormalizationProps.txt
 - https://github.com/amd/aocl-compression/tree/675d5807ee07ef916eded5f088d6bcc82ba23198
-writeup: https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/qwen-60.md
+- https://github.com/BurntSushi/rust-snappy
+writeup: https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/qwen-90.md
 artifacts:
-- competition/evidence/qwen-60/result.json
-- competition/evidence/qwen-60/verification.json
-- competition/evidence/qwen-60/official-report.txt
+- competition/evidence/qwen-90/result.json
+- competition/evidence/qwen-90/verification.json
+- competition/evidence/qwen-90/official-report.txt
 agents:
 - name: Codex
   model: GPT-6
-notes: Matched the pinned physical Parquet sample, ordered output digest and full token content digest across
-  all eight launches.
+notes: The scored revision is e8e713e2b211e265689aa76ab49e3180934ff0a9. All eight launches matched both output digests
+  and every official check passed. The official median speedup was 90.233x over stock Halo.
 limitations: Measured on the pinned 100,000-document FineWeb-Edu sample using 16 CPU workers and Qwen/Qwen3-4B-Instruct-2507.
-  Measures complete document tokenization before packing. The optimized native path uses audited tokenizer
-  assets.
+  Measures complete document tokenization before packing. The optimized native path uses audited tokenizer assets.
 extra:
-  model: "Qwen/Qwen3-4B-Instruct-2507"
-  reference_row: "qwen3-4b-tokenization-cpu16"
+  model: Qwen/Qwen3-4B-Instruct-2507
+  reference_row: qwen3-4b-tokenization-cpu16

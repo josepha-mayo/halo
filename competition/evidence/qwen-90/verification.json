@@ -1,0 +1,171 @@
+{
+  "verified": {
+    "row": "qwen3-4b-tokenization-cpu16",
+    "revision": "e8e713e2b211e265689aa76ab49e3180934ff0a9",
+    "stock": "f954f04cc568610049f7ce008da531ad5d620661",
+    "model": {
+      "id": "Qwen/Qwen3-4B-Instruct-2507",
+      "revision": "cdbee75f17c01a7cc42f958dc650907174af0554"
+    },
+    "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+    "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+    "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+    "tokens": 103997880,
+    "stock_ms": 25732.42227791343,
+    "candidate_ms": 285.17719299998134,
+    "official_x": 90.23310036548088,
+    "reference_revision": "bcfc5fae6bc0eb399876b07b376289368decbb21",
+    "reference_ms": 422.6530840387568,
+    "versus_current_x": 1.4820718290707926,
+    "target_ms": 4.226530840387568,
+    "target_met": false
+  },
+  "official_launches": {
+    "warm-up-base": {
+      "tokenize_s": 25.942,
+      "tokens_per_second": 4008864.7820234704,
+      "cpu_seconds": 304.014,
+      "load_s": 2.171,
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "total_tokens": 103997880,
+      "input_rows": 100000,
+      "tokenized_rows": 100000,
+      "workers": 16,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    "base-1": {
+      "tokenize_s": 25.732,
+      "tokens_per_second": 4041511.4782747496,
+      "cpu_seconds": 302.541,
+      "load_s": 2.129,
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "total_tokens": 103997880,
+      "input_rows": 100000,
+      "tokenized_rows": 100000,
+      "workers": 16,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    "base-2": {
+      "tokenize_s": 25.994,
+      "tokens_per_second": 4000914.9484968483,
+      "cpu_seconds": 303.53,
+      "load_s": 2.176,
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "total_tokens": 103997880,
+      "input_rows": 100000,
+      "tokenized_rows": 100000,
+      "workers": 16,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    "base-3": {
+      "tokenize_s": 25.659,
+      "tokens_per_second": 4053123.8141056,
+      "cpu_seconds": 303.598,
+      "load_s": 2.167,
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "total_tokens": 103997880,
+      "input_rows": 100000,
+      "tokenized_rows": 100000,
+      "workers": 16,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    "warm-up-head": {
+      "tokenize_s": 0.285,
+      "tokens_per_second": 364483394.4242609,
+      "cpu_seconds": 2.77,
+      "load_s": 0.006,
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "total_tokens": 103997880,
+      "input_rows": 100000,
+      "tokenized_rows": 100000,
+      "workers": 16,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    "head-1": {
+      "tokenize_s": 0.285,
+      "tokens_per_second": 364678110.8474085,
+      "cpu_seconds": 2.766,
+      "load_s": 0.006,
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "total_tokens": 103997880,
+      "input_rows": 100000,
+      "tokenized_rows": 100000,
+      "workers": 16,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    "head-2": {
+      "tokenize_s": 0.281,
+      "tokens_per_second": 370023469.04715663,
+      "cpu_seconds": 2.759,
+      "load_s": 0.006,
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "total_tokens": 103997880,
+      "input_rows": 100000,
+      "tokenized_rows": 100000,
+      "workers": 16,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    },
+    "head-3": {
+      "tokenize_s": 0.289,
+      "tokens_per_second": 360182886.2259257,
+      "cpu_seconds": 2.833,
+      "load_s": 0.006,
+      "content_sha256": "4ab6a53af7e4cafcda68bfcaedd3f137754a63b97b042a956854d660b521cc62",
+      "total_tokens": 103997880,
+      "input_rows": 100000,
+      "tokenized_rows": 100000,
+      "workers": 16,
+      "ordered_sha256": "ad71cb432b21c683527c215f20412e6955248e7f7cf0c1723f3eb524f0438446",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+    }
+  },
+  "same_host_preview": {
+    "prior": [
+      {
+        "time_ms": 437.9776929272339,
+        "cpu_s": 4.0,
+        "load_s": 0.05
+      },
+      {
+        "time_ms": 424.8121620621532,
+        "cpu_s": 3.981,
+        "load_s": 0.05
+      }
+    ],
+    "next": [
+      {
+        "time_ms": 284.4713830854744,
+        "cpu_s": 2.768,
+        "load_s": 0.006
+      },
+      {
+        "time_ms": 288.1227280013263,
+        "cpu_s": 2.781,
+        "load_s": 0.006
+      }
+    ],
+    "time_ms": {
+      "incumbent": 431.39492749469355,
+      "candidate": 286.29705554340035,
+      "relative_x": 1.5068088167232216,
+      "reduction": 0.33634579987748703
+    },
+    "cpu_s": {
+      "incumbent": 3.9905,
+      "candidate": 2.7744999999999997,
+      "relative_x": 1.4382771670571275,
+      "reduction": 0.3047237188322266
+    },
+    "digests_matched": 4,
+    "advanced_to_stock": true,
+    "baseline_commit": "bcfc5fae6bc0eb399876b07b376289368decbb21",
+    "candidate_commit": "e8e713e2b211e265689aa76ab49e3180934ff0a9"
+  }
+}

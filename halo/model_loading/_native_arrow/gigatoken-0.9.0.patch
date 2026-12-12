@@ -1,6 +1,6 @@
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -27,6 +27,8 @@
+@@ -27,10 +27,13 @@
  sonic-rs = "0.5.8"
  memchr = "2.8.0"
  aho-corasick = "1.1"
@@ -9,15 +9,45 @@
  serde = { version = "1.0.228", features = ["derive"] }
  flate2 = "1.1"
  zstd = "0.13"
+ spm_precompiled = "0.1.4"
++snap = "=1.1.2"
+ simdutf = "0.7.0"
+ winnow = { version = "1", features = ["simd"] }
+ parquet = { version = "59.1.0", default-features = false, features = [
+@@ -83,6 +86,7 @@
+ criterion = "0.8"
+ fancy-regex = "0.18.0"
+ rand = "0.10"
++snap = "=1.1.2"
+ simdutf = "0.7.0"
+ tempfile = "3.27.0"
+ 
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -717,0 +718 @@
+@@ -715,6 +715,7 @@
+  "memchr",
+  "memmap2",
+  "numpy",
 + "onig",
-@@ -728,0 +730 @@
+  "parquet",
+  "priority-queue",
+  "pyo3",
+@@ -723,9 +724,11 @@
+  "rustc-hash",
+  "serde",
+  "simdutf",
++ "snap",
+  "sonic-rs",
+  "spm_precompiled",
+  "tempfile",
 + "unicode-normalization-alignments",
-@@ -1529,0 +1532,22 @@
-+
-+[[package]]
+  "ureq",
+  "winnow",
+  "zstd",
+@@ -1529,6 +1532,28 @@
+ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+ 
+ [[package]]
 +name = "onig"
 +version = "6.5.1"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -38,7 +68,15 @@
 + "cc",
 + "pkg-config",
 +]
-@@ -2334,0 +2359,9 @@
++
++[[package]]
+ name = "oorandom"
+ version = "11.1.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -2332,6 +2357,15 @@
+ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+ 
+ [[package]]
 +name = "unicode-normalization-alignments"
 +version = "0.1.12"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -48,16 +86,20 @@
 +]
 +
 +[[package]]
+ name = "unicode-segmentation"
+ version = "1.13.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,7 @@
  #![feature(portable_simd)]
  
 +mod halo_arrow;
++mod halo_parquet_plain;
  pub(crate) mod batch;
  pub(crate) mod bindings;
  pub(crate) mod bpe;
-@@ -529,6 +530,9 @@
+@@ -529,6 +531,9 @@
  // Module registration
  // ---------------------------------------------------------------------------
  
@@ -99,6 +141,9 @@
 -            .cloned()
 -            .zip((0..).map(TokenId::from))
 -            .collect();
+-        let ranked_merges = ranked_merges.map(Arc::new);
+-        let pair_ranks = if ranked_merges.is_none() {
+-            PairRankTable::build(&merges, byte_remapping.as_ref(), vocab.len()).map(Arc::new)
 +        let reverse_vocab = || {
 +            // Halo's audited mode never enables ignore_merges or adds
 +            // tokens to this native vocabulary. It uses the explicit
@@ -122,15 +167,11 @@
 +                let cache = Self::seed_reachable_vocabulary(&vocab);
 +                (reverse_vocab(), pair_thread.join().expect("merge table thread"), Some(cache))
 +            })
-+        } else {
-+            (reverse_vocab(), pair_table(), None)
-+        };
-         let ranked_merges = ranked_merges.map(Arc::new);
--        let pair_ranks = if ranked_merges.is_none() {
--            PairRankTable::build(&merges, byte_remapping.as_ref(), vocab.len()).map(Arc::new)
--        } else {
+         } else {
 -            None
--        };
++            (reverse_vocab(), pair_table(), None)
+         };
++        let ranked_merges = ranked_merges.map(Arc::new);
          let mut token_arena = Vec::new();
 -        let pretoken_cache = Self::seeded_pretoken_cache(
 -            &vocab,
@@ -156,7 +197,7 @@
          Tokenizer {
              merges: Arc::new(merges),
              pair_ranks,
-@@ -614,7 +631,103 @@
+@@ -614,7 +631,125 @@
          }
  
          let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
@@ -193,6 +234,28 @@
 +            }
 +        }
 +        true
++    }
++
++    pub(crate) fn halo_worker_clone(&self) -> Self {
++        Self {
++            merges: Arc::clone(&self.merges),
++            pair_ranks: self.pair_ranks.clone(),
++            ranked_merges: self.ranked_merges.clone(),
++            vocab: Arc::clone(&self.vocab),
++            vocab_inv: Arc::clone(&self.vocab_inv),
++            byte_remapping: self.byte_remapping.clone(),
++            token_arena: self.token_arena.clone(),
++            pretoken_cache: self.pretoken_cache.clone(),
++            pretoken_cache_long: self.pretoken_cache_long.clone(),
++            merge_scratch: MergeScratch::default(),
++            symbol_scratch: Vec::new(),
++            pretokenizer_type: self.pretokenizer_type,
++            added_tokens: self.added_tokens.clone(),
++            added_matcher: self.added_matcher.clone(),
++            normalize_nfc: self.normalize_nfc,
++            add_prefix_space: self.add_prefix_space,
++            ignore_merges: self.ignore_merges,
++        }
 +    }
 +
 +    pub(crate) fn from_halo_tables(
@@ -261,3 +324,36 @@
      }
  
      /// Create a new tokenizer sharing the same model data but with a
+--- a/src/bpe/pretoken_cache.rs
++++ b/src/bpe/pretoken_cache.rs
+@@ -107,6 +107,22 @@
+     }
+ }
+ 
++impl Clone for Slots {
++    fn clone(&self) -> Self {
++        let layout = Self::layout(self.cap);
++        // SAFETY: the layout is the validated, nonzero size of the source allocation.
++        let raw = unsafe { alloc(layout) };
++        let Some(ptr) = NonNull::new(raw as *mut Entry) else {
++            handle_alloc_error(layout)
++        };
++        super::madvise_hugepage(raw, layout.size());
++        // SAFETY: all source slots are initialized and the new allocation has the same
++        // size and alignment. No other object aliases the destination.
++        unsafe { std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.cap) };
++        Self { ptr, cap: self.cap }
++    }
++}
++
+ impl Drop for Slots {
+     fn drop(&mut self) {
+         // SAFETY: allocated in `new_zeroed` with this exact layout.
+@@ -154,6 +170,7 @@
+     let _ = p;
+ }
+ 
++#[derive(Clone)]
+ pub(crate) struct ShortPretokenCache {
+     slots: Slots,
+     /// `cap - 1` (capacity is a power of two).
