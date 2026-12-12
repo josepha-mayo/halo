@@ -9,6 +9,8 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
+from halo.model_loading._canonical_bpe import model_index, verified
+
 try:
     from halo.model_loading._nemotron_native._halo_gigatoken import NemotronTokenizer, unpack_plain_pages
 except ImportError:  # Unsupported platforms keep the existing encoder.
@@ -37,7 +39,7 @@ def _asset_identity(path: Path) -> tuple[int, int, int, int]:
 @lru_cache(maxsize=1)
 def _audited_payload(path: str, identity: tuple[int, int, int, int]) -> bytes | None:
     source = Path(path).read_bytes()
-    return source if sha256(source).hexdigest() == AUDITED_NEMOTRON_TOKENIZER_SHA256 else None
+    return source if verified(source, AUDITED_NEMOTRON_TOKENIZER_SHA256) else None
 
 
 def supports_native_nemotron(tokenizer: PreTrainedTokenizer) -> bool:
@@ -57,7 +59,7 @@ def native_nemotron_encoder(path: str, expected_bytes: int | None = None):
 @lru_cache(maxsize=1)
 def _native_encoder(path: str, identity: tuple[int, int, int, int], expected_bytes: int | None):
     source = _audited_payload(path, identity)
-    return NemotronTokenizer(source, expected_bytes) if source is not None else None
+    return NemotronTokenizer(source, expected_bytes, model_index=model_index()) if source is not None else None
 
 
 def tokenize_native_nemotron_batch(

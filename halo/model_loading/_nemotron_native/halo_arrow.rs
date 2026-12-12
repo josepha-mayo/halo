@@ -44,11 +44,14 @@ enum Pattern {
     Regex(String),
 }
 
-fn load_nemotron(source: &[u8], expected_bytes: Option<usize>) -> Result<NemotronTokenizer> {
+fn load_nemotron(source: &[u8], expected_bytes: Option<usize>, model_index: Option<&[u8]>) -> Result<NemotronTokenizer> {
     // The Python caller verified the complete tokenizer asset, including
     // ByteLevel settings, no normalization, and the literal added-token flags.
     std::thread::scope(|scope| {
-        let bpe = scope.spawn(|| load_raw_nemotron(source, expected_bytes));
+        let bpe = scope.spawn(|| match model_index {
+            Some(index) => indexed(source,index,expected_bytes),
+            None => load_raw_nemotron(source,expected_bytes),
+        });
         let config: RulesFile = sonic_rs::from_slice(source)?;
         let Some(Split { pattern: Some(Pattern::Regex(pattern)) }) = config.pre_tokenizer.pretokenizers.first()
         else {
@@ -372,9 +375,9 @@ impl NemotronTokenizer {
 #[pymethods]
 impl NemotronTokenizer {
     #[new]
-    #[pyo3(signature = (source, expected_bytes=None))]
-    fn new(py: Python<'_>, source: PyBackedBytes, expected_bytes: Option<usize>) -> PyResult<Self> {
-        py.detach(|| load_nemotron(source.as_ref(), expected_bytes))
+    #[pyo3(signature = (source, expected_bytes=None, *, model_index=None))]
+    fn new(py: Python<'_>, source: PyBackedBytes, expected_bytes: Option<usize>, model_index: Option<PyBackedBytes>) -> PyResult<Self> {
+        py.detach(|| load_nemotron(source.as_ref(), expected_bytes, model_index.as_deref()))
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
@@ -545,4 +548,66 @@ fn _halo_gigatoken(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PlainTextFrame>()?;
     module.add_function(wrap_pyfunction!(unpack_plain_pages, module)?)?;
     Ok(())
+}
+
+// The authenticated side index contains only offsets into the original
+// tokenizer and numeric rule triples. Spelling bytes always come from source.
+const VOCABULARY: usize = 131072;
+const RULES: usize = 269443;
+fn lane(row: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(row[i..i+4].try_into().unwrap())
+}
+fn split_index<'a>(source: &[u8], index: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
+    ensure!(source.len()==17077484 && index.len()==VOCABULARY*8+RULES*12, "invalid model index lengths");
+    Ok(index.split_at(VOCABULARY*8))
+}
+fn read_index_vocab(source: &[u8], offsets: &[u8]) -> Result<Vec<Arc<[u8]>>> {
+    let inverse = byte_alphabet();
+    let mut vocab = Vec::with_capacity(VOCABULARY);
+    let mut rough = Vec::new();
+    for entry in offsets.chunks_exact(8) {
+        let quoted = source.get(lane(entry,0) as usize..lane(entry,4) as usize)
+            .ok_or_else(|| eyre::eyre!("invalid indexed vocabulary offset"))?;
+        let body=quoted.strip_prefix(b"\"").and_then(|x|x.strip_suffix(b"\""))
+            .ok_or_else(|| eyre::eyre!("not a JSON string"))?;
+        ensure!(!body.is_empty(), "empty token");
+        if body.iter().all(|&x| (33..=126).contains(&x) && x!=b'\\') {
+            vocab.push(Arc::from(body));
+            continue;
+        }
+        let decoded: Cow<'_,str>=if memchr::memchr(b'\\',body).is_some() {
+            Cow::Owned(sonic_rs::from_slice::<String>(quoted)?)
+        } else { Cow::Borrowed(std::str::from_utf8(body)?) };
+        rough.clear();
+        for ch in decoded.chars() {
+            rough.push(*inverse.get(ch as usize).ok_or_else(|| eyre::eyre!("invalid byte alphabet"))?);
+        }
+        vocab.push(Arc::from(rough.as_slice()));
+    }
+    Ok(vocab)
+}
+
+fn indexed(source: &[u8], index: &[u8], expected_bytes: Option<usize>) -> Result<(Tokenizer, Option<DenseCache>)> {
+    use crate::bpe::{ranked_merge_key, tiktoken::RankedMerges};
+    let (offsets,rules)=split_index(source,index)?;
+    let (ranked,(vocab,dense))=std::thread::scope(|scope| {
+        let task=scope.spawn(|| {
+            let vocab=read_index_vocab(source,offsets)?;
+            let dense=Tokenizer::dense_seed(&vocab,expected_bytes);
+            Ok::<_,eyre::Report>((vocab,dense))
+        });
+        let mut ranked=RankedMerges::with_capacity_and_hasher(RULES,Default::default());
+        for (rank,row) in rules.chunks_exact(12).enumerate() {
+            let (a,b,c)=(lane(row,0),lane(row,4),lane(row,8));
+            ensure!((a|b|c)<VOCABULARY as u32,"invalid Nemotron edge");
+            let key=ranked_merge_key(TokenId(a),TokenId(b));
+            ensure!(ranked.insert(key,(TokenId(c),rank as u32)).is_none(),"duplicate edge");
+        }
+        Ok::<_,eyre::Report>((ranked,task.join().expect("byte vocabulary")?))
+    })?;
+    let fallback_bytes=if dense.is_some(){expected_bytes.map(|n|n/8)}else{expected_bytes};
+    let min=if dense.is_some(){MAX_KEY_BYTES+1}else{1};
+    let mut tokenizer=Tokenizer::from_halo_ranked_tables(ranked,vocab,fallback_bytes,min)?;
+    tokenizer.set_pretokenizer_type(PretokenizerType::Nemotron);
+    Ok((tokenizer,dense))
 }
