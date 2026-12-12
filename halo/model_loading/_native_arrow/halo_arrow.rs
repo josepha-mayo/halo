@@ -117,7 +117,7 @@ impl StockRules {
 
     fn encode_fragments(
         &self, tokenizer: &mut Tokenizer, text: &str, first: usize,
-        blocked: &[u8; 8192], output: &mut Vec<u32>,
+        blocked: &[u8; 8192], output: &mut Vec<u32>, end: usize,
     ) {
         // The producer checked all bytes before first using the same guard.
         // An unavailable or incompatible offset falls back to stock.
@@ -125,7 +125,7 @@ impl StockRules {
             || !text.get(first..).and_then(|tail| tail.chars().next())
                 .is_some_and(|ch| stock_hazard(text, first, ch, blocked))
         {
-            self.encode(tokenizer, text, output, usize::MAX);
+            self.encode(tokenizer, text, output, end);
             return;
         }
         let bytes = text.as_bytes();
@@ -137,16 +137,18 @@ impl StockRules {
             let left = (floor..hazard).rev().find(|&point| stock_cut(bytes, point)).unwrap_or(cursor);
             let right = (hazard + 1..ceiling).find(|&point| stock_cut(bytes, point)).unwrap_or(bytes.len());
             if left > cursor {
-                tokenizer.encode_halo_qwen_prefix(&bytes[cursor..left], output, usize::MAX);
+                tokenizer.encode_halo_qwen_prefix(&bytes[cursor..left], output, end.saturating_sub(output.len()));
+                if output.len() >= end { return; }
             }
             // Every added token was audited as having no ASCII space.
             // These boundaries cannot split a literal or a stock pretoken.
-            self.encode(tokenizer, &text[left..right], output, usize::MAX);
+            self.encode(tokenizer, &text[left..right], output, end);
+            if output.len() >= end { return; }
             cursor = right;
             next = next_stock_hazard(text, cursor, blocked);
         }
         if cursor < bytes.len() {
-            tokenizer.encode_halo_qwen_prefix(&bytes[cursor..], output, usize::MAX);
+            tokenizer.encode_halo_qwen_prefix(&bytes[cursor..], output, end.saturating_sub(output.len()));
         }
     }
 }
@@ -288,13 +290,14 @@ impl ArrowTokenizer {
     /// A PLAIN page needs neither an intermediate Arrow text column nor a bounds table.
     /// A declined page releases its provisional outputs before Arrow retries the page.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(source, rows, nullable, expanded, rules, eos, blocked, capacity=None))]
     fn encode_fused<'py>(
         &mut self, py: Python<'py>, source: PyBackedBytes, rows: usize, nullable: bool,
-        expanded: usize, rules: &StockRules, eos: u32, blocked: PyBackedBytes,
+        expanded: usize, rules: &StockRules, eos: u32, blocked: PyBackedBytes, capacity: Option<usize>,
     ) -> PyResult<Option<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<u32>>)>> {
         let guard: &[u8; 8192] = blocked.as_ref().try_into()
             .map_err(|_| PyValueError::new_err("Invalid eligibility bitmap"))?;
-        if rows > 1_000_000 || expanded > 32 * 1024 * 1024 || i32::try_from(eos).is_err() {
+        if capacity == Some(0) || rows > 1_000_000 || expanded > 32 * 1024 * 1024 || i32::try_from(eos).is_err() {
             return Ok(None);
         }
         let page = py.detach(|| -> Result<_> {
@@ -315,14 +318,16 @@ impl ArrowTokenizer {
                             bytes.as_ptr(), bytes.len(), span.as_ptr(), 1, guard.as_ptr(), &mut hazard,
                         )
                     };
+                    let room = capacity.unwrap_or(usize::MAX);
+                    let end = ids.len().saturating_add(room);
                     if routed == 0 {
-                        rules.encode(tokenizer, text, &mut ids, usize::MAX);
+                        rules.encode(tokenizer, text, &mut ids, end);
                     } else if hazard != 0 {
-                        rules.encode_fragments(tokenizer, text, hazard as usize - 1, guard, &mut ids);
+                        rules.encode_fragments(tokenizer, text, hazard as usize - 1, guard, &mut ids, end);
                     } else {
-                        tokenizer.encode_halo_qwen_prefix(bytes, &mut ids, usize::MAX);
+                        tokenizer.encode_halo_qwen_prefix(bytes, &mut ids, room);
                     }
-                    ids.push(eos);
+                    if ids.len() < end { ids.push(eos); }
                     offsets.push(i32::try_from(ids.len())?);
                     Ok(())
                 },
@@ -447,7 +452,7 @@ impl ArrowTokenizer {
                 .ok_or_else(|| PyValueError::new_err("Stock document span is outside the source"))?;
             let doc = std::str::from_utf8(doc)
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
-            rules.encode_fragments(&mut self.tokenizer, doc, hazard, blocked, &mut ids);
+            rules.encode_fragments(&mut self.tokenizer, doc, hazard, blocked, &mut ids, usize::MAX);
             ids.push(eos);
             offsets.push(i32::try_from(ids.len())
                 .map_err(|_| PyValueError::new_err("Stock tokens exceed the Arrow list offset range"))?);
@@ -480,6 +485,88 @@ impl ArrowTokenizer {
         Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<i32>>,
     )> {
         let lengths = input.as_slice()?;
+        let (ordered, row_lengths, row_offsets, bin_offsets) = bfd_layout(lengths, capacity)?;
+        Ok((ordered.into_pyarray(py), row_lengths.into_pyarray(py), row_offsets.into_pyarray(py), bin_offsets.into_pyarray(py)))
+    }
+
+    /// Gather one logical packing group from slices of any number of physical pages.
+    /// The source arrays live until the detached copy finishes. No page concatenation.
+    #[staticmethod]
+    fn pack_pages<'py>(
+        py: Python<'py>,
+        pieces: Vec<(PyReadonlyArray1<'py, i32>, PyReadonlyArray1<'py, u32>, usize, usize)>,
+        capacity: i32,
+    ) -> PyResult<(Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i32>>,
+                   Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<i32>>)> {
+        let mut docs = Vec::new();
+        let mut lengths = Vec::new();
+        for (bounds, values, start, stop) in &pieces {
+            let flat = values.as_slice()?;
+            let offsets = bounds.as_slice()?.get(*start..=*stop)
+                .filter(|_| start <= stop)
+                .ok_or_else(|| PyValueError::new_err("Invalid source row range"))?;
+            for win in offsets.windows(2) {
+                let span = flat.get(win[0] as usize..win[1] as usize)
+                    .ok_or_else(|| PyValueError::new_err("Invalid token offsets"))?;
+                docs.push(span);
+                lengths.push(win[1] - win[0]);
+            }
+        }
+        let (values, lengths, offsets, bins) = py.detach(move || -> PyResult<_> {
+            let (order, lengths, offsets, bins) = bfd_layout(&lengths, capacity)?;
+            let mut values = Vec::with_capacity(*offsets.last().unwrap() as usize);
+            for index in order {
+                values.extend_from_slice(docs[index as usize]);
+            }
+            Ok((values, lengths, offsets, bins))
+        })?;
+        Ok((values.into_pyarray(py), lengths.into_pyarray(py),
+            offsets.into_pyarray(py), bins.into_pyarray(py)))
+    }
+
+    /// Scatter flat IDs into the final independently computed packing order.
+    fn scatter<'py>(
+        &self,
+        offsets: PyReadonlyArray1<'py, i64>,
+        ids: PyReadonlyArray1<'py, u32>,
+        starts: PyReadonlyArray1<'py, i32>,
+        mut output: PyReadwriteArray1<'py, u32>,
+    ) -> PyResult<()> {
+        let offsets = offsets.as_slice()?;
+        let ids = ids.as_slice()?;
+        let starts = starts.as_slice()?;
+        let output = output.as_slice_mut()?;
+        if offsets.len() != starts.len() + 1 {
+            return Err(PyValueError::new_err("offset and destination counts differ"));
+        }
+        for (&start, window) in starts.iter().zip(offsets.windows(2)) {
+            let source = ids.get(window[0] as usize..window[1] as usize)
+                .ok_or_else(|| PyValueError::new_err("invalid source offsets"))?;
+            let start = start as usize;
+            let target = output.get_mut(start..start.saturating_add(source.len()))
+                .ok_or_else(|| PyValueError::new_err("invalid destination offset"))?;
+            target.copy_from_slice(source);
+        }
+        Ok(())
+    }
+
+}
+
+unsafe extern "C" {
+    fn halo_route_qwen_span_hazards(src: *const u8, size: usize, bounds: *const i64,
+                                    rows: usize, blocked: *const u8, out: *mut i64) -> i32;
+}
+
+#[pymodule]
+fn _halo_gigatoken(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ArrowTokenizer>()?;
+    module.add_class::<StockRules>()?;
+    Ok(())
+}
+
+
+fn bfd_layout(lengths: &[i32], capacity: i32)
+    -> PyResult<(Vec<i64>, Vec<i32>, Vec<i32>, Vec<i32>)> {
         if capacity < 1 || lengths.len() > i32::MAX as usize || lengths.iter().any(|&n| n < 0 || n > capacity) {
             return Err(PyValueError::new_err("invalid document length or packing capacity"));
         }
@@ -535,45 +622,5 @@ impl ArrowTokenizer {
             }
             bin_offsets.push(ordered.len() as i32);
         }
-        Ok((ordered.into_pyarray(py), row_lengths.into_pyarray(py), row_offsets.into_pyarray(py), bin_offsets.into_pyarray(py)))
-    }
-
-    /// Scatter flat IDs into the final independently computed packing order.
-    fn scatter<'py>(
-        &self,
-        offsets: PyReadonlyArray1<'py, i64>,
-        ids: PyReadonlyArray1<'py, u32>,
-        starts: PyReadonlyArray1<'py, i32>,
-        mut output: PyReadwriteArray1<'py, u32>,
-    ) -> PyResult<()> {
-        let offsets = offsets.as_slice()?;
-        let ids = ids.as_slice()?;
-        let starts = starts.as_slice()?;
-        let output = output.as_slice_mut()?;
-        if offsets.len() != starts.len() + 1 {
-            return Err(PyValueError::new_err("offset and destination counts differ"));
-        }
-        for (&start, window) in starts.iter().zip(offsets.windows(2)) {
-            let source = ids.get(window[0] as usize..window[1] as usize)
-                .ok_or_else(|| PyValueError::new_err("invalid source offsets"))?;
-            let start = start as usize;
-            let target = output.get_mut(start..start.saturating_add(source.len()))
-                .ok_or_else(|| PyValueError::new_err("invalid destination offset"))?;
-            target.copy_from_slice(source);
-        }
-        Ok(())
-    }
-
-}
-
-unsafe extern "C" {
-    fn halo_route_qwen_span_hazards(src: *const u8, size: usize, bounds: *const i64,
-                                    rows: usize, blocked: *const u8, out: *mut i64) -> i32;
-}
-
-#[pymodule]
-fn _halo_gigatoken(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<ArrowTokenizer>()?;
-    module.add_class::<StockRules>()?;
-    Ok(())
+        Ok((ordered, row_lengths, row_offsets, bin_offsets))
 }

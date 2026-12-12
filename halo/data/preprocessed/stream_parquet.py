@@ -55,6 +55,7 @@ from halo.data.preprocessed.parquet_text_spans import (
 from halo.data.preprocessed.qwen_pretokenizer import QwenPretokenizerFallback
 from halo.data.preprocessed.qwen_stock_worker import DeferredQwenTokenizer, start_qwen_split_tokenizers
 from halo.data.preprocessed.stream_encoded_lists import (
+    _packed_table,
     encode_arrow_documents,
     encode_bfd_documents,
     encode_shared_spans,
@@ -752,7 +753,81 @@ def _materialize_tokenized_shards(outputs: list[Path]) -> Dataset:
     return Dataset(concat_tables([MemoryMappedTable.from_file(str(path)) for path in outputs]))
 
 
-def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers):
+def _packed_groups(encoded):
+    """Bridge physical page boundaries without copying any token buffers."""
+    parts = []
+    count = 0
+    for offsets, values in encoded:
+        first = 0
+        rows = len(offsets) - 1
+        while first < rows:
+            stop = min(rows, first + PACK_BATCH_ROWS - count)
+            parts.append((offsets, values, first, stop))
+            count += stop - first
+            first = stop
+            if count == PACK_BATCH_ROWS:
+                yield parts
+                parts = []
+                count = 0
+    if parts:
+        yield parts
+
+
+def _write_packed_pages(pool, encode, pages, workers, capacity, scratch):
+    """Overlap bounded input, ordered BFD groups and contiguous Arrow shards."""
+    def ordered():
+        indices = iter(range(len(pages)))
+        pending = deque(pool.submit(encode, i) for i in islice(indices, 2 * workers))
+        while pending:
+            index, result = pending.popleft().result()
+            following = next(indices, None)
+            if following is not None:
+                pending.append(pool.submit(encode, following))
+            yield result
+
+    def write(path, groups):
+        count = 0
+        with ExitStack() as stack:
+            writer = None
+            for pieces in groups:
+                values, lengths, offsets, bins = ArrowTokenizer.pack_pages(pieces, capacity)
+                packed = _packed_table(values.view(np.int32), lengths, offsets, bins)
+                if writer is None:
+                    writer = stack.enter_context(pa.ipc.new_stream(str(path), packed.schema))
+                writer.write_table(packed)
+                count += len(lengths)
+        return count
+
+    outputs = []
+    accepted = 0
+    lanes = min(4, max(1, workers // 3))
+    with ThreadPoolExecutor(max_workers=lanes) as writers:
+        groups = _packed_groups(ordered())
+        pending = deque()
+        while batch := list(islice(groups, 4)):
+            path = Path(scratch) / f"fused-{len(outputs):06d}.arrow"
+            outputs.append(path)
+            pending.append(writers.submit(write, path, batch))
+            if len(pending) >= 2 * lanes:
+                accepted += pending.popleft().result()
+        accepted += sum(task.result() for task in pending)
+    if not accepted:
+        raise ValueError("Every example in the 'train' split was dropped during tokenization.")
+    report_rejected_rows(sum(p.page.rows for p in pages), accepted, "streaming tokenization of 'train' (raw text)")
+    logger.info("Fused %d accepted documents into %d BFD shards", accepted, len(outputs))
+    return _materialize_tokenized_shards(outputs)
+
+
+def fuse_packed(parquet, config, asset, scratch):
+    if ArrowTokenizer is None or not hasattr(ArrowTokenizer, "pack_pages"):
+        return None
+    workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
+    return _tokenize_fused_pages(
+        parquet, config.text_field, None, asset, workers, capacity=config.max_length, scratch=scratch
+    )
+
+
+def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers, *, capacity=None, scratch=None):
     """Decode and emit complete PLAIN rows in worker-local Snappy windows."""
     guard = qwen_span_hazard_bitmap()
     plan = parquet_text_pages(parquet, text_field, workers)
@@ -803,15 +878,19 @@ def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers):
                 model.result()
                 state.native = encoder.arrow_encoder.copy_worker()
             if compressed is not None:
-                result = state.native.encode_fused(compressed, page.rows, nullable, header[2], rules, eos, guard)
+                args = (compressed, page.rows, nullable, header[2], rules, eos, guard)
+                result = state.native.encode_fused(*args) if capacity is None else state.native.encode_fused(*args, capacity)
                 if result is not None:
-                    return index, make_table(*result)
+                    return index, make_table(*result) if capacity is None else result
                 decoded = frame.decode_with_arrow()
             if not hasattr(state, "fallback"):
                 fallback = QwenRawTextEncoder(None)
                 fallback.arrow_encoder = state.native
                 fallback.use_stock_pretokenizer(QwenPretokenizerFallback(fallback, asset[2]["added_tokens_decoder"]))
                 state.fallback = fallback
+            if capacity is not None:
+                values = encode_bfd_documents(decoded.to_pylist(), state.fallback, eos, capacity)
+                return index, (values.offsets.to_numpy(), values.values.to_numpy().view(np.uint32))
             return index, encode_arrow_documents(decoded.combine_chunks(), state.fallback, eos, None)
 
         # Start dictionary pages first so Arrow can overlap model construction.
@@ -822,8 +901,10 @@ def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers):
         )
         tables = [None] * len(pages)
         with ThreadPoolExecutor(max_workers=2) as startup, ThreadPoolExecutor(max_workers=workers) as pool:
-            fingerprint = startup.submit(getattr, dataset, "_fingerprint")
             model = startup.submit(encoder.prepare)
+            if capacity is not None:
+                return _write_packed_pages(pool, encode, pages, workers, capacity, scratch), metadata
+            fingerprint = startup.submit(getattr, dataset, "_fingerprint")
             for index, table in pool.map(encode, order):
                 tables[index] = table
             key = Hasher.hash((fingerprint.result(), "qwen3-fused-pages-v1", text_field, eos))
