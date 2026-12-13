@@ -307,7 +307,43 @@ fn expand_tile(src: &mut &[u8], scratch: &mut Vec<u8>, mut pos: usize,
                goal: usize, limit: usize) -> Result<usize> {
     let bytes = *src;
     let mut i = 0;
-    while pos < goal {
+    'tile: while pos < goal {
+        // A run of short Snappy operations. Tag position depends only
+        // on the previous tag, independently of copy distance or output.
+        if bytes.len() - i >= 134 && goal - pos >= 64 {
+            // SAFETY: the last iteration starts at most 51 bytes later,
+            // and even an unsupported tag looks ahead at most 65 bytes.
+            // Reading that word needs another four bytes. Each accepted
+            // operation writes 16 initialized bytes and advances by 1..16.
+            unsafe {
+                let base=scratch.as_mut_ptr();
+                let data=bytes.as_ptr();
+                let mut word=u32::from_le(data.add(i).cast::<u32>().read_unaligned());
+                'group: {
+                    for _ in 0..4 {
+                        let tag=word as u8;
+                        let kind=tag & 3;
+                        let literal=kind==0;
+                        let k=i+2+((tag>>2) as usize);
+                        let l=i+1+(kind as usize);
+                        let j=if literal {k} else {l};
+                        let a=data.add(k).cast::<u32>().read_unaligned();
+                        let b=data.add(l).cast::<u32>().read_unaligned();
+                        let next=u32::from_le(if literal {a} else {b});
+                        let op=OPS[tag as usize];
+                        let n=op.len as usize;
+                        let d=((((word>>8) as u16)&op.mask)|op.high) as usize;
+                        if (n==0) | ((!literal) & ((d<n) | (d>pos))) { break 'group; }
+                        let src=if literal {data.add(i+1)} else {base.add(pos-d).cast_const()};
+                        std::ptr::copy(src,base.add(pos),16);
+                        pos+=n;
+                        i=j;
+                        word=next;
+                    }
+                    continue 'tile;
+                }
+            }
+        }
         if bytes.len() - i >= 17 && scratch.len() - pos >= 16 {
             let word=u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
             let op=OPS[(word as u8) as usize];
