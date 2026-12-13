@@ -1,20 +1,42 @@
-# Qwen3 full-document tokenization at 90.233×
+# Submission
 
-Team lead: @josepha-mayo
+## Track
 
-White Circle Halo Competition · `opt-hf` · `tokenization` · `Qwen/Qwen3-4B-Instruct-2507`
+- Track: opt-hf
+- Model: Qwen/Qwen3-4B-Instruct-2507
+- Category: tokenization
+- Reference row: qwen3-4b-tokenization-cpu16
+- Best-use tracks: none
+- Team lead: @josepha-mayo
+- Branch of the public fork that holds the final code: opt-hf-tokenization-evidence
 
-Public fork branch `opt-hf-tokenization-evidence` · Reference row `qwen3-4b-tokenization-cpu16`
+## What changed and why
 
-The scored median for 100,000 FineWeb-Edu documents fell from **25.732 s to 0.285 s**, or **90.233×** over stock Halo. The row includes tokenizer and input loading. It produced 103,997,880 token IDs in source order on an RTX PRO 6000 Blackwell host using 16 pinned CPUs. It measures CPU tokenization before packing or training.
+The loader verifies the original tokenizer and a compact graph of merge parents. It constructs the rank table and short keys directly from those parents while workers read pages. Each worker streams a compressed Parquet page into bounded Snappy windows and emits token IDs as complete documents become available. The decoder reads ahead across several tags while applying copies in order. The native encoder probes multiple cache entries with AVX2, checks the full keys and computes misses with Qwen BPE. Unsupported pages fall back to Arrow. The coordinator returns the completed Arrow tables in source order.
 
-Workers stream Snappy into bounded windows and encode each complete document before reusing the buffer. Each worker retains decompression history and any incomplete row. A failed validation discards provisional output for that page and falls back to Arrow. Dictionary pages use the direct path only when all indices are present in identity order. Native Qwen3 BPE preserves added tokens, the stock split rules and Unicode normalization. The loader checks every 1 MiB block of the pinned tokenizer against its ordered SHA-256 manifest in parallel. Results are assembled in source order.
+## Result
 
-The stock Halo comparator verified inputs, batch digests, cold launches and whole launch after one warm-up and three interleaved measurements per side. Run `python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16` from the checkout in the stock image.
+The whole sample rose from 3,996,278.5 to 456,191,381.9 text tokens per second, **114.154× stock**. The reference row uses 100,000 FineWeb-Edu documents, 16 pinned CPUs, one discarded warm-up per side and three interleaved measurements per side. The full documents have variable lengths. No training batch or seed applies.
 
-[Stock rerun and exact digests](RERUN.md) · [Official report](evidence/qwen-90/official-report.txt) · [Writeup](WRITEUP.md)
+## How to reproduce
 
-The native encoder builds on [Gigatoken 0.9.0](https://pypi.org/project/gigatoken/0.9.0/). See the writeup for dependencies, model and dataset revisions.
+```bash
+python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16
+```
+
+Use one RTX 6000 PRO host. Allow six minutes for the full comparison. [Rerun and hashes](RERUN.md) · [Official report](evidence/qwen-114/official-report.txt) · [Writeup](WRITEUP.md)
+
+## What it builds on
+
+- https://github.com/marcelroed/gigatoken
+- https://www.unicode.org/Public/17.0.0/ucd/DerivedAge.txt
+- https://www.unicode.org/Public/17.0.0/ucd/DerivedNormalizationProps.txt
+- https://github.com/amd/aocl-compression/tree/675d5807ee07ef916eded5f088d6bcc82ba23198
+- https://github.com/BurntSushi/rust-snappy
+
+## Limits
+
+This CPU benchmark includes loading and full-document tokenization. It excludes packing, training and GPU kernels. The fast path depends on the pinned Qwen3 tokenizer assets. Other corpora may have different hit rates.
 
 ## Acknowledgment
 

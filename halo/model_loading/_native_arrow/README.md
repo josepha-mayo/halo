@@ -46,3 +46,21 @@ history and any incomplete row. A page that requests unavailable history or fail
 discards all provisional output and falls back to Arrow. A dictionary is streamed directly only when all rows are present and each decoded index
 is its row ordinal. The ordinary Arrow reader handles other dictionary pages. Output columns retain physical order and immutable all-one masks.
 The [Snappy license](SNAP-LICENSE.txt) covers the snap crate used to check stream lengths.
+
+## Qwen rank graph
+
+The optional rank graph contains the byte permutation and two little-endian
+32-bit parent IDs per merge. Its recipe needs only the pinned tokenizer.
+From the checkout root rebuild it with the following command.
+
+```sh
+python halo/model_loading/_canonical_bpe/compile_edges.py "$TOKENIZER_JSON" halo/model_loading/_canonical_bpe/edges.bin
+```
+
+Every launch authenticates the original tokenizer and the graph before using
+the specialized constructor. Missing or corrupt graphs use the JSON loader.
+The rank array and pretoken cache are constructed in memory during loading.
+The encoder follows parents in rank order. It reconstructs only keys of up
+to 15 bytes since longer strings always use the general merge path. The
+encoder-only object has no reverse vocabulary and must not be used for decoding.
+No corpus input, document encodings or previously filled caches are included.

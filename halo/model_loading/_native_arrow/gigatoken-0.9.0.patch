@@ -14,17 +14,41 @@
  simdutf = "0.7.0"
  winnow = { version = "1", features = ["simd"] }
  parquet = { version = "59.1.0", default-features = false, features = [
-@@ -83,6 +86,7 @@
+@@ -43,6 +46,8 @@
+     "flate2-rust_backend",
+ ] }
+ arrow-array = "59"
++arrow-ipc = "=59.1.0"
++flatbuffers = "=25.12.19"
+ arrow-schema = "59"
+ ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
+
+@@ -83,6 +88,7 @@
  criterion = "0.8"
  fancy-regex = "0.18.0"
  rand = "0.10"
 +snap = "=1.1.2"
  simdutf = "0.7.0"
  tempfile = "3.27.0"
- 
+
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -715,6 +715,7 @@
+@@ -701,12 +701,14 @@
+ dependencies = [
+  "aho-corasick",
+  "arrow-array",
++ "arrow-ipc",
+  "arrow-schema",
+  "base64 0.22.1",
+  "criterion",
+  "dashmap",
+  "eyre",
+  "fancy-regex",
++ "flatbuffers",
+  "flate2",
+  "icu",
+  "indicatif",
+@@ -715,6 +717,7 @@
   "memchr",
   "memmap2",
   "numpy",
@@ -32,7 +56,7 @@
   "parquet",
   "priority-queue",
   "pyo3",
-@@ -723,9 +724,11 @@
+@@ -723,9 +726,11 @@
   "rustc-hash",
   "serde",
   "simdutf",
@@ -44,9 +68,9 @@
   "ureq",
   "winnow",
   "zstd",
-@@ -1529,6 +1532,28 @@
+@@ -1529,6 +1534,28 @@
  checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
- 
+
  [[package]]
 +name = "onig"
 +version = "6.5.1"
@@ -73,9 +97,9 @@
  name = "oorandom"
  version = "11.1.5"
  source = "registry+https://github.com/rust-lang/crates.io-index"
-@@ -2332,6 +2357,15 @@
+@@ -2332,6 +2359,15 @@
  checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
- 
+
  [[package]]
 +name = "unicode-normalization-alignments"
 +version = "0.1.12"
@@ -118,7 +142,7 @@
 -        Self::from_tables(merges, None, vocab, byte_remapping)
 +        Self::from_tables(merges, None, vocab, byte_remapping, false, false)
      }
- 
+
      /// Construct from an explicit-rank merge table (`ranked_merge_key(a, b)`
 @@ -282,7 +282,7 @@
          byte_remapping: Option<ByteRemapping>,
@@ -127,7 +151,7 @@
 -        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping)
 +        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping, false, false)
      }
- 
+
      /// Shared construction tail ([`Self::new`], [`Self::new_ranked`] and
 @@ -295,30 +295,47 @@
          ranked_merges: Option<RankedMerges>,
@@ -197,9 +221,9 @@
          Tokenizer {
              merges: Arc::new(merges),
              pair_ranks,
-@@ -614,7 +631,125 @@
+@@ -614,7 +631,231 @@
          }
- 
+
          let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
 -        Ok(Self::from_tables(merges, None, vocab, byte_remapping))
 +        Ok(Self::from_tables(merges, None, vocab, byte_remapping, false, false))
@@ -256,6 +280,112 @@
 +            add_prefix_space: self.add_prefix_space,
 +            ignore_merges: self.ignore_merges,
 +        }
++    }
++
++    /// Build an encode-only Qwen tokenizer. The input is the byte permutation
++    /// followed by pairs of little-endian parent IDs in original merge order.
++    pub(crate) fn from_rank_edges(bytes: &[u8]) -> Result<(Self, Vec<u128>)> {
++        eyre::ensure!(bytes.len() == 1211352, "bad Qwen rank graph size");
++        let (alphabet, edges) = bytes.split_at(256);
++        let n = 256 + edges.len() / 8;
++        let mut mapping = vec![TokenId(u32::MAX); 256];
++        let mut keys = Vec::with_capacity(n);
++        for (id, &b) in alphabet.iter().enumerate() {
++            let dst = &mut mapping[b as usize];
++            eyre::ensure!(dst.0 == u32::MAX, "duplicate byte");
++            *dst = TokenId(id as u32);
++            keys.push((1u128 << 120) | b as u128);
++        }
++        let pairs = || edges.chunks_exact(8).enumerate().map(|(i, pair)| {
++            let a = u32::from_le_bytes(pair[..4].try_into().unwrap());
++            let b = u32::from_le_bytes(pair[4..].try_into().unwrap());
++            (a, b, i as u32 + 256)
++        });
++        let ranks = || -> Result<PairRankTable> {
++            let dense_log2 = 11;
++            let mut dense = vec![u32::MAX; 1 << (2 * dense_log2)];
++            let size = (n * 2).next_power_of_two();
++            let mask = size - 1;
++            let shift = 64 - size.trailing_zeros();
++            let mut slots = vec![u64::MAX; size];
++            for (a, b, id) in pairs() {
++                eyre::ensure!(a < id && b < id, "forward edge");
++                if (a | b) >> dense_log2 == 0 {
++                    dense[((a << dense_log2) | b) as usize] = id;
++                }
++                let key = ((a as u64) << 21) | b as u64;
++                let mut j = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize;
++                let mut distance = 0;
++                while slots[j] != u64::MAX {
++                    eyre::ensure!(slots[j] >> 21 != key && distance < 64, "bad rank collision");
++                    j = (j + 1) & mask;
++                    distance += 1;
++                }
++                slots[j] = (key << 21) | id as u64;
++            }
++            Ok(PairRankTable {
++                dense: dense.into_boxed_slice(), dense_log2,
++                slots: slots.into_boxed_slice(), mask, shift,
++            })
++        };
++        let (table, cache) = std::thread::scope(|scope| -> Result<_> {
++            let rank_task = scope.spawn(ranks);
++            const DATA: u128 = (1u128 << 120) - 1;
++            for (a, b, id) in pairs() {
++                eyre::ensure!(a < id && b < id, "invalid token parent");
++                let left = keys[a as usize];
++                let right = keys[b as usize];
++                let width = left >> 120;
++                let len = width + (right >> 120);
++                // An overlength parent cannot produce a short descendant.
++                let key = if left == 0 || right == 0 || len > 15 {
++                    0
++                } else {
++                    (len << 120) | (left & DATA) | ((right & DATA) << (8 * width))
++                };
++                keys.push(key);
++            }
++            let mut cache = ShortPretokenCache::with_at_least(n, 0);
++            for (id, &key) in keys.iter().enumerate() {
++                if key == 0 { continue; }
++                let (val, ext) = pack_val_inline(&[TokenId(id as u32)]).unwrap();
++                cache.insert(key, pretoken_key_hash(key), val, ext);
++            }
++            Ok((rank_task.join().expect("rank builder")?, cache))
++        })?;
++        let tokenizer = Self {
++            merges: Arc::new(HashMap::default()),
++            pair_ranks: Some(Arc::new(table)),
++            ranked_merges: None,
++            vocab_inv: Arc::new(HashMap::default()),
++            vocab: Arc::new(Vec::new()),
++            byte_remapping: Some(ByteRemapping { mapping }),
++            token_arena: Vec::new(),
++            pretoken_cache: cache,
++            pretoken_cache_long: HashMap::default(),
++            merge_scratch: MergeScratch::default(),
++            symbol_scratch: Vec::new(),
++            pretokenizer_type: PretokenizerType::Qwen2,
++            added_tokens: Vec::new(),
++            added_matcher: None,
++            normalize_nfc: false,
++            add_prefix_space: false,
++            ignore_merges: false,
++        };
++        Ok((tokenizer, keys))
++    }
++
++    pub(crate) fn check_rank_keys(&self, keys: &[u128]) -> bool {
++        let mut scratch = [TokenId(0); SHORT_MERGE_MAX];
++        keys.len() == 151643 && keys.iter().enumerate().all(|(id, &key)| {
++            if key == 0 { return true; }
++            let buf = key.to_le_bytes();
++            let bytes = &buf[..buf[15] as usize];
++            let n = Self::merge_short(
++                self.byte_remapping.as_ref(), self.pair_ranks.as_deref(), &self.merges, bytes, &mut scratch,
++            );
++            n == 1 && scratch[0].0 as usize == id
++        })
 +    }
 +
 +    pub(crate) fn from_halo_tables(
@@ -322,8 +452,73 @@
 +        }
 +        out.truncate(limit);
      }
- 
+
      /// Create a new tokenizer sharing the same model data but with a
+@@ -1063,6 +1304,52 @@
+         }
+     }
+
++    #[cfg(target_arch = "x86_64")]
++    #[target_feature(enable = "avx2")]
++    unsafe fn emit_vector_chunk(
++        &mut self, batch: &SpanBatch<'_>, n: usize, out: &mut Vec<u32>,
++        mut record: impl FnMut(usize, usize),
++    ) {
++        use std::arch::x86_64::*;
++        const D: usize = 16;
++        const _: () = assert!(D <= crate::pretokenize::SPAN_BATCH_SLACK);
++        let unpack = _mm_setr_epi8(1, 2, 3, -1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
++        assert!(n <= PRETOKEN_CHUNK);
++        out.reserve(4 * n);
++        let mut w = out.len();
++        let mut dst = out.as_mut_ptr();
++        let mut table = self.pretoken_cache.probe_view();
++        for i in 0..D.min(n) {
++            table.prefetch(batch.entries[i].meta);
++        }
++        for i in 0..n {
++            table.prefetch(batch.entries[i+D].meta);
++            let (key, h) = (batch.entries[i].key, batch.entries[i].meta);
++            // SAFETY: dispatch checks AVX2. Refresh both pointers on every
++            // slow path since growth can invalidate either allocation.
++            let raw = unsafe { table.probe_vector(key, h) };
++            let count = (_mm_cvtsi128_si32(raw) as u32 & 255) as usize;
++            // SAFETY: reserve above and probe_emit_slow guarantee four
++            // writable lanes per remaining span. A miss commits none.
++            unsafe {
++                _mm_storeu_si128(dst.add(w).cast(), _mm_shuffle_epi8(raw, unpack));
++            }
++            if count.wrapping_sub(1) < 4 {
++                w += count;
++            } else {
++                // Zero is a miss and bit 7 marks out-of-line encodings.
++                // SAFETY: fill_spans initialized every entry below n.
++                let bytes = unsafe { batch.span(i) };
++                w = self.probe_emit_slow(bytes, key, h, out, w);
++                dst = out.as_mut_ptr();
++                table = self.pretoken_cache.probe_view();
++            }
++            record(i, w);
++        }
++        // SAFETY: only initialized lanes advanced the cursor.
++        unsafe { out.set_len(w) };
++    }
++
+     /// Probe-and-emit for one chunk: branchless flat emit with a single
+     /// rare data-dependent branch per pretoken. Every iteration stores the
+     /// probed value's four token lanes unconditionally at the write cursor
+@@ -1087,6 +1374,11 @@
+         out: &mut Vec<u32>,
+         mut record: impl FnMut(usize, usize),
+     ) {
++        #[cfg(target_arch = "x86_64")]
++        if std::arch::is_x86_feature_detected!("avx2") {
++            // SAFETY: the vector path is available on this processor.
++            return unsafe { self.emit_vector_chunk(batch, n, out, record) };
++        }
+         // One check up front so `i`- and `pf`-indexing of the batch arrays
+         // below is provably in bounds (removes two per-iteration compares).
+         assert!(n <= PRETOKEN_CHUNK);
 --- a/src/bpe/pretoken_cache.rs
 +++ b/src/bpe/pretoken_cache.rs
 @@ -107,6 +107,22 @@
@@ -357,3 +552,178 @@
  pub(crate) struct ShortPretokenCache {
      slots: Slots,
      /// `cap - 1` (capacity is a power of two).
+@@ -462,6 +479,31 @@
+         };
+         (val, ext, m0 | m1)
+     }
++
++    // Both slots fit one aligned line. Compute two exact equality masks
++    // and keep the four output lanes packed until the final shuffle.
++    #[cfg(target_arch = "x86_64")]
++    #[target_feature(enable = "avx2")]
++    #[inline]
++    pub(crate) unsafe fn probe_vector(&self, key: u128, h: u64) -> std::arch::x86_64::__m128i {
++        use std::arch::x86_64::*;
++        let entries = self.pair_ptr(h);
++        let target = _mm_set_epi64x((key >> 64) as i64, key as i64);
++        // SAFETY: pair_ptr returns a live pair on a cache-line boundary.
++        // Entry is repr(C) with two 16-byte halves and no padding.
++        unsafe {
++            let p = entries.cast::<__m128i>();
++            let ka = _mm_cmpeq_epi64(_mm_load_si128(p), target);
++            let kb = _mm_cmpeq_epi64(_mm_load_si128(p.add(2)), target);
++            let ma = _mm_and_si128(ka, _mm_shuffle_epi32::<0x4e>(ka));
++            let mb = _mm_and_si128(kb, _mm_shuffle_epi32::<0x4e>(kb));
++            let a = _mm_and_si128(_mm_load_si128(p.add(1)), ma);
++            let b = _mm_and_si128(_mm_load_si128(p.add(3)), mb);
++            // At most one resident has this full key. Empty slots have zero
++            // values and a long span's key is zero, so both yield count zero.
++            _mm_or_si128(a, b)
++        }
++    }
+ }
+
+ #[cfg(test)]
+--- a/src/pretokenize/fast/mask.rs
++++ b/src/pretokenize/fast/mask.rs
+@@ -1380,84 +1380,69 @@
+                 continue 'refill;
+             }
+
+-            // Phase B: flat emission with no data-dependent branch. One
+-            // hoisted check proves every 16-byte key load in-bounds of the
+-            // input slice; only a fill reaching within 16 bytes of EOF
+-            // routes through the careful per-span pack.
++            // Only spans starting inside the last 15 bytes need a short
++            // read. Ordered nonempty spans give at most 15 such starts.
+             let emit_n = nb.min(needed);
+-            let last_end = unsafe { *bufp.add(emit_n - 1) } as usize;
+             let entries = &mut batch.entries[n..n + emit_n];
++            let remaining = len - fill_base;
++            let mut bulk = emit_n;
++            // SAFETY: phase A initialized buf[0..emit_n], whose offsets
++            // are monotonically increasing ends relative to fill_base.
++            if remaining < 16 {
++                bulk = 0;
++            } else {
++                while bulk > 1 && unsafe { *bufp.add(bulk - 2) } as usize > remaining - 16 {
++                    bulk -= 1;
++                }
++            }
+             let base_ptr = unsafe { bytes.as_ptr().add(fill_base) };
+-            // `prev`/`end` in usize: the u16 boundary domain forced two
+-            // `& 0xffff` masks and a duplicated 15-compare per span (the
+-            // compiler cannot see end >= prev in u16 subtraction).
+             let mut prev = 0usize;
+-            if fill_base + last_end + 16 <= len {
+-                // Every x86 tier shares this scalar key pack. An AVX-512
+-                // masked pack (`vmovdqu8 {k}{z}` under a tok_len-derived
+-                // kmask, vpextrq/vmovq into the CRC) measured −36% warm /
+-                // −30% cold on Zen 5 (5-round interleaved A/B, 1 GB
+-                // gpt2, tokens identical): this plain load's address
+-                // depends only on `prev`, so it issues early and the
+-                // table row + ANDs apply late, while the masked load's
+-                // kmask waits on the whole boundary→tok_len chain and the
+-                // extracts add a vector→GPR crossing before the CRC —
+-                // per-span work went from overlapping to serialized
+-                // (~90% of loop samples on the masked load + dependents).
+-                // Do not re-try; the VBMI2 tier's only divergence is
+-                // `flatten_bits_avx512` in phase A.
+-                for (i, e) in entries.iter_mut().enumerate() {
+-                    let end = unsafe { *bufp.add(i) } as usize;
+-                    let tok_len = end - prev;
+-                    let p = unsafe { base_ptr.add(prev) };
+-                    prev = end;
+-                    // SAFETY: p + 16 <= base_ptr + last_end + 16 <= end of
+-                    // the input slice (hoisted check above).
+-                    let raw = unsafe { (p as *const u128).read_unaligned() };
+-                    // Branchless pack_pretoken_key: one ldp from
+-                    // PACK_MASK_TABLE instead of the 7-op per-half ALU
+-                    // chain (see the table's docs). tok_len >= 1
+-                    // (boundaries are strictly increasing), so the clamped
+-                    // length is in the table's 1..=15 domain. Long spans
+-                    // take key 0 (pretoken_key_hash(0) == 0) through the
+-                    // `keep` AND-mask — an if/select here gets if-converted
+-                    // into a real branch (LLVM hoists it to skip the two
+-                    // loads), reintroducing the pattern-free n > 15 branch
+-                    // this loop exists to avoid.
+-                    let m = tok_len.min(15);
+-                    // SAFETY: m <= 15, in the 16-entry table.
+-                    let [mask_lo, mask_hi] = unsafe { *pack_masks.add(m) };
+-                    let keep = ((tok_len <= 15) as u64).wrapping_neg();
+-                    let klo = (raw as u64) & mask_lo & keep;
+-                    let khi = (((raw >> 64) as u64 & mask_hi) | ((m as u64) << 56)) & keep;
+-                    let key = (klo as u128) | ((khi as u128) << 64);
+-                    let hv = fill_span_hash::<X86_CRC>(key);
+-                    prefetch(hv);
+-                    // meta = hash for short spans, length for long ones
+-                    // (see `BatchEntry::meta`), in the same AND-mask style
+-                    // as the key routing — a select gets if-converted.
+-                    let meta = (hv & keep) | (tok_len as u64 & !keep);
+-                    e.key = key;
+-                    e.ptr = p;
+-                    e.meta = meta;
++            for (i, e) in entries[..bulk].iter_mut().enumerate() {
++                // SAFETY: the previous end is the current start. It is
++                // at most remaining - 16 throughout the bulk region.
++                let end = unsafe { *bufp.add(i) } as usize;
++                let size = end - prev;
++                let p = unsafe { base_ptr.add(prev) };
++                prev = end;
++                e.ptr = p;
++                if size > 15 {
++                    e.key = 0;
++                    e.meta = size as u64;
++                    continue;
+                 }
+-            } else {
+-                for (i, e) in entries.iter_mut().enumerate() {
++                let raw = unsafe { (p as *const u128).read_unaligned() };
++                // SAFETY: the mask indices cover the complete 0..=15 range.
++                let [lo, hi] = unsafe { *pack_masks.add(size) };
++                let a = raw as u64 & lo;
++                let b = ((raw >> 64) as u64 & hi) | ((size as u64) << 56);
++                let key = (a as u128) | ((b as u128) << 64);
++                let h = fill_span_hash::<X86_CRC>(key);
++                prefetch(h);
++                e.key = key;
++                e.meta = h;
++            }
++            // Remaining spans fit in the last 15 bytes. Copy the suffix
++            // once, then read padded lanes without leaving the allocation.
++            if bulk < emit_n {
++                let tail = &bytes[fill_base + prev..];
++                debug_assert!(tail.len() <= 15);
++                let mut padded = [0u8; 32];
++                padded[..tail.len()].copy_from_slice(tail);
++                let start = prev;
++                for i in bulk..emit_n {
+                     let end = unsafe { *bufp.add(i) } as usize;
+-                    let tok_len = end - prev;
+-                    let p = unsafe { base_ptr.add(prev) };
++                    let size = end - prev;
++                    let off = prev - start;
++                    let raw = u128::from_le_bytes(padded[off..off+16].try_into().unwrap());
++                    let [lo, hi] = PACK_MASK_TABLE[size];
++                    let key = (raw & (lo as u128 | ((hi as u128) << 64))) | ((size as u128) << 120);
++                    let h = fill_span_hash::<X86_CRC>(key);
++                    prefetch(h);
++                    entries[i].key = key;
++                    entries[i].meta = h;
++                    // Preserve the original pointer for the cold miss path.
++                    entries[i].ptr = unsafe { base_ptr.add(prev) };
+                     prev = end;
+-                    // SAFETY: as above for the span bounds.
+-                    let span = unsafe { std::slice::from_raw_parts(p, tok_len) };
+-                    let (key, hv) = match pack_pretoken_key(span) {
+-                        Some(key) => (key, fill_span_hash::<X86_CRC>(key)),
+-                        None => (0, 0),
+-                    };
+-                    prefetch(hv);
+-                    let meta = if key != 0 { hv } else { tok_len as u64 };
+-                    e.key = key;
+-                    e.ptr = p;
+-                    e.meta = meta;
+                 }
+             }
+             n += emit_n;

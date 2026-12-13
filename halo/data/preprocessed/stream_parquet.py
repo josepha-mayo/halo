@@ -55,6 +55,7 @@ from halo.data.preprocessed.parquet_text_spans import (
 from halo.data.preprocessed.qwen_pretokenizer import QwenPretokenizerFallback
 from halo.data.preprocessed.qwen_stock_worker import DeferredQwenTokenizer, start_qwen_split_tokenizers
 from halo.data.preprocessed.stream_encoded_lists import (
+    _packed_table,
     encode_arrow_documents,
     encode_bfd_documents,
     encode_shared_spans,
@@ -752,7 +753,117 @@ def _materialize_tokenized_shards(outputs: list[Path]) -> Dataset:
     return Dataset(concat_tables([MemoryMappedTable.from_file(str(path)) for path in outputs]))
 
 
-def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers):
+def _packed_groups(encoded):
+    """Bridge physical page boundaries without copying any token buffers."""
+    parts = []
+    count = 0
+    for offsets, values in encoded:
+        first = 0
+        rows = len(offsets) - 1
+        while first < rows:
+            stop = min(rows, first + PACK_BATCH_ROWS - count)
+            parts.append((offsets, values, first, stop))
+            count += stop - first
+            first = stop
+            if count == PACK_BATCH_ROWS:
+                yield parts
+                parts = []
+                count = 0
+    if parts:
+        yield parts
+
+
+def _write_packed_pages(pool, encode, pages, workers, capacity, scratch):
+    """Overlap bounded input, ordered BFD groups and contiguous Arrow shards."""
+    def ordered():
+        # Expensive pages can strand workers in the final group. Start
+        # larger pages first within one wave, with a second wave queued.
+        # Consume only the original page order so BFD ties are unchanged.
+        def weight(i):
+            frame = pages[i]
+            dictionary = frame.dictionary
+            return frame.page.uncompressed + (
+                dictionary.uncompressed if dictionary is not None and frame.page.encoding != 0 else 0
+            )
+
+        pending = {}
+        for begin in range(0, len(pages), workers):
+            end = min(begin + workers, len(pages))
+            if not begin:
+                for i in sorted(range(end), key=weight, reverse=True):
+                    pending[i] = pool.submit(encode, i)
+            following = range(end, min(end + workers, len(pages)))
+            for i in sorted(following, key=weight, reverse=True):
+                pending[i] = pool.submit(encode, i)
+            for i in range(begin, end):
+                _, result = pending.pop(i).result()
+                yield result
+
+    # Let Arrow serialize the exact list item names and nullability.
+    # Each writer gathers immutable source slices in the original BFD
+    # order directly into the stream, avoiding an ID-sized staging array.
+    direct = hasattr(ArrowTokenizer, "write_packed_shard") and np.little_endian
+    if direct:
+        column = pa.list_(pa.int32())
+        schema = pa.schema([("input_ids", column), ("seq_lengths", column)]).serialize().to_pybytes()
+
+    def write(path, groups):
+        if direct:
+            return ArrowTokenizer.write_packed_shard(path, schema, groups, capacity)
+        count = 0
+        with ExitStack() as stack:
+            writer = None
+            for pieces in groups:
+                values, lengths, offsets, bins = ArrowTokenizer.pack_pages(pieces, capacity)
+                packed = _packed_table(values.view(np.int32), lengths, offsets, bins)
+                if writer is None:
+                    writer = stack.enter_context(pa.ipc.new_stream(str(path), packed.schema))
+                writer.write_table(packed)
+                count += len(lengths)
+        return count
+
+    def materialize(path, batch):
+        # Mapping only after the stream has closed lets readers validate
+        # the EOS marker and keeps all work inside the preparation timer.
+        count = write(path, batch)
+        return count, MemoryMappedTable.from_file(str(path))
+
+    # One map per shard, ordered by submission even if writers finish
+    # out of order. Limit the outstanding groups as well as the read-ahead.
+    outputs = []
+    accepted = 0
+    lanes = min(4, max(1, workers // 3))
+    with ThreadPoolExecutor(max_workers=lanes) as writers:
+        groups = _packed_groups(ordered())
+        pending = deque()
+        while batch := list(islice(groups, 8)):
+            path = Path(scratch) / f"fused-{len(outputs) + len(pending):06d}.arrow"
+            pending.append(writers.submit(materialize, path, batch))
+            if len(pending) >= lanes + 1:
+                count, table = pending.popleft().result()
+                outputs.append(table)
+                accepted += count
+        for task in pending:
+            count, table = task.result()
+            outputs.append(table)
+            accepted += count
+    if not accepted:
+        raise ValueError("Every example in the 'train' split was dropped during tokenization.")
+    report_rejected_rows(sum(p.page.rows for p in pages), accepted, "streaming tokenization of 'train' (raw text)")
+    logger.info("Fused %d accepted documents into %d BFD shards", accepted, len(outputs))
+    return Dataset(concat_tables(outputs))
+
+
+def fuse_packed(parquet, config, asset, scratch):
+    if ArrowTokenizer is None or not hasattr(ArrowTokenizer, "pack_pages"):
+        return None
+    workers = min(available_cpu_count(), resolve_map_num_proc(config.num_proc))
+    return _tokenize_fused_pages(
+        parquet, config.text_field, None, asset, workers, capacity=config.max_length, scratch=scratch
+    )
+
+
+def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers, *, capacity=None, scratch=None):
     """Decode and emit complete PLAIN rows in worker-local Snappy windows."""
     guard = qwen_span_hazard_bitmap()
     plan = parquet_text_pages(parquet, text_field, workers)
@@ -803,15 +914,19 @@ def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers):
                 model.result()
                 state.native = encoder.arrow_encoder.copy_worker()
             if compressed is not None:
-                result = state.native.encode_fused(compressed, page.rows, nullable, header[2], rules, eos, guard)
+                args = (compressed, page.rows, nullable, header[2], rules, eos, guard)
+                result = state.native.encode_fused(*args) if capacity is None else state.native.encode_fused(*args, capacity)
                 if result is not None:
-                    return index, make_table(*result)
+                    return index, make_table(*result) if capacity is None else result
                 decoded = frame.decode_with_arrow()
             if not hasattr(state, "fallback"):
                 fallback = QwenRawTextEncoder(None)
                 fallback.arrow_encoder = state.native
                 fallback.use_stock_pretokenizer(QwenPretokenizerFallback(fallback, asset[2]["added_tokens_decoder"]))
                 state.fallback = fallback
+            if capacity is not None:
+                values = encode_bfd_documents(decoded.to_pylist(), state.fallback, eos, capacity)
+                return index, (values.offsets.to_numpy(), values.values.to_numpy().view(np.uint32))
             return index, encode_arrow_documents(decoded.combine_chunks(), state.fallback, eos, None)
 
         # Start dictionary pages first so Arrow can overlap model construction.
@@ -822,8 +937,10 @@ def _tokenize_fused_pages(parquet, text_field, dataset, asset, workers):
         )
         tables = [None] * len(pages)
         with ThreadPoolExecutor(max_workers=2) as startup, ThreadPoolExecutor(max_workers=workers) as pool:
-            fingerprint = startup.submit(getattr, dataset, "_fingerprint")
             model = startup.submit(encoder.prepare)
+            if capacity is not None:
+                return _write_packed_pages(pool, encode, pages, workers, capacity, scratch), metadata
+            fingerprint = startup.submit(getattr, dataset, "_fingerprint")
             for index, table in pool.map(encode, order):
                 tables[index] = table
             key = Hasher.hash((fingerprint.result(), "qwen3-fused-pages-v1", text_field, eos))

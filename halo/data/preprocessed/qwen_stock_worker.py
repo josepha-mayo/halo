@@ -1,5 +1,6 @@
 """Keep stock fallback tokenization independent of the native encoder's startup."""
 
+import hashlib
 import multiprocessing
 import os
 import re
@@ -17,10 +18,12 @@ from transformers import Qwen2Tokenizer
 
 from halo.data.preprocessed.qwen_pretokenizer import QwenPretokenizerFallback
 from halo.hardware import available_cpu_count
+from halo.model_loading._canonical_bpe import verified, _SOURCE
 from halo.model_loading._native_arrow.backend import ArrowTokenizer
 from halo.model_loading.qwen_unicode_guard import QWEN3_ADDED_TOKEN_PREFIX
 from halo.model_loading.tokenizer_backend import (
     QwenRawTextEncoder,
+    _VerifiedQwenAsset,
     load_local_qwen_raw_text_encoder,
     load_local_qwen_stock_backend,
 )
@@ -171,6 +174,28 @@ class _Fallback:
             conn.send(None)
 
 
+def _encoder_factory(asset):
+    # Read and verify the graph before page threads start. This avoids
+    # making the native constructor wait for Python I/O during large copies.
+    source = asset[1]
+    if isinstance(source, bytes) and hasattr(ArrowTokenizer, "_from_rank_edges") and (
+        type(asset) is _VerifiedQwenAsset or verified(source, _SOURCE)
+    ):
+        index = Path(__file__).resolve().parents[2] / "model_loading" / "_canonical_bpe" / "edges.bin"
+        try:
+            edges = index.read_bytes()
+        except OSError:
+            edges = None
+        if edges and hashlib.sha256(edges).hexdigest() == "8169dd694b589682241f42c7e1737d50b4c0b903a1fbbafe0c46b4789ffe4558":
+            def create(current):
+                if current is source:
+                    return ArrowTokenizer._from_rank_edges(edges)
+                return ArrowTokenizer(current, audited_reachable=True, parallel=True)
+
+            return create
+    return partial(ArrowTokenizer, audited_reachable=True, parallel=True)
+
+
 @contextmanager
 def start_qwen_split_tokenizers(
     asset: tuple[Path, bytes, dict],
@@ -181,7 +206,7 @@ def start_qwen_split_tokenizers(
     metadata = _stock_metadata(asset)
     if ArrowTokenizer is not None:
         encoder = QwenRawTextEncoder(None, asset[1])
-        encoder.defer_arrow_encoder(partial(ArrowTokenizer, audited_reachable=True, parallel=True))
+        encoder.defer_arrow_encoder(_encoder_factory(asset))
         encoder.use_stock_pretokenizer(QwenPretokenizerFallback(encoder, asset[2]["added_tokens_decoder"]))
         if not defer_native:
             encoder.prepare_for_fork()

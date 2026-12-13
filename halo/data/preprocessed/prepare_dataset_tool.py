@@ -25,6 +25,7 @@ from halo.data.preprocessed.preparation import finalize_preprocessed_splits, pre
 from halo.data.preprocessed.qwen_stock_worker import DeferredQwenTokenizer, start_qwen_split_tokenizers
 from halo.data.preprocessed.stream_parquet import (
     load_flat_text_parquet,
+    fuse_packed,
     open_stream_parquet,
     stage_parquet_inputs,
     stream_packed_text,
@@ -312,6 +313,15 @@ def bake(
         staged_inputs = None
         if asset is not None:
             stack.enter_context(scratch_dataset_maps(scratch))
+            if sys.platform == "linux":
+                fused = fuse_packed(parquet, config, asset, scratch)
+                if fused is not None:
+                    train, tokenizer = fused
+                    finalize_preprocessed_splits(
+                        {"train": train}, tokenizer, config, output_dir, reuse_packed_arrow=True
+                    )
+                    logger.info("Preprocessing complete for %d packed training rows", len(train))
+                    return
             staged_inputs = stack.enter_context(stage_parquet_inputs(parquet, config, scratch))
             logger.info("Loading tokenizer from %s", config.model_name_or_path)
             if sys.platform == "linux":

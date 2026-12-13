@@ -117,7 +117,7 @@ impl StockRules {
 
     fn encode_fragments(
         &self, tokenizer: &mut Tokenizer, text: &str, first: usize,
-        blocked: &[u8; 8192], output: &mut Vec<u32>,
+        blocked: &[u8; 8192], output: &mut Vec<u32>, end: usize,
     ) {
         // The producer checked all bytes before first using the same guard.
         // An unavailable or incompatible offset falls back to stock.
@@ -125,7 +125,7 @@ impl StockRules {
             || !text.get(first..).and_then(|tail| tail.chars().next())
                 .is_some_and(|ch| stock_hazard(text, first, ch, blocked))
         {
-            self.encode(tokenizer, text, output, usize::MAX);
+            self.encode(tokenizer, text, output, end);
             return;
         }
         let bytes = text.as_bytes();
@@ -137,16 +137,18 @@ impl StockRules {
             let left = (floor..hazard).rev().find(|&point| stock_cut(bytes, point)).unwrap_or(cursor);
             let right = (hazard + 1..ceiling).find(|&point| stock_cut(bytes, point)).unwrap_or(bytes.len());
             if left > cursor {
-                tokenizer.encode_halo_qwen_prefix(&bytes[cursor..left], output, usize::MAX);
+                tokenizer.encode_halo_qwen_prefix(&bytes[cursor..left], output, end.saturating_sub(output.len()));
+                if output.len() >= end { return; }
             }
             // Every added token was audited as having no ASCII space.
             // These boundaries cannot split a literal or a stock pretoken.
-            self.encode(tokenizer, &text[left..right], output, usize::MAX);
+            self.encode(tokenizer, &text[left..right], output, end);
+            if output.len() >= end { return; }
             cursor = right;
             next = next_stock_hazard(text, cursor, blocked);
         }
         if cursor < bytes.len() {
-            tokenizer.encode_halo_qwen_prefix(&bytes[cursor..], output, usize::MAX);
+            tokenizer.encode_halo_qwen_prefix(&bytes[cursor..], output, end.saturating_sub(output.len()));
         }
     }
 }
@@ -270,6 +272,7 @@ fn load_raw_qwen(source: &[u8], audited_reachable: bool, parallel: bool) -> Resu
 #[pyclass]
 struct ArrowTokenizer {
     tokenizer: Tokenizer,
+    audit_keys: Option<Arc<Vec<u128>>>,
     plain_scratch: Vec<u8>,
 }
 
@@ -278,23 +281,31 @@ impl ArrowTokenizer {
     #[new]
     #[pyo3(signature=(source, audited_reachable=false, parallel=false))]
     fn new(py: Python<'_>, source: PyBackedBytes, audited_reachable: bool, parallel: bool) -> PyResult<Self> {
-        Ok(Self { plain_scratch: Vec::new(), tokenizer: py.detach(|| load_raw_qwen(&source, audited_reachable, parallel)).map_err(|error| PyValueError::new_err(error.to_string()))? })
+        Ok(Self { audit_keys: None, plain_scratch: Vec::new(), tokenizer: py.detach(|| load_raw_qwen(&source, audited_reachable, parallel)).map_err(|error| PyValueError::new_err(error.to_string()))? })
+    }
+
+    #[staticmethod]
+    fn _from_rank_edges(py: Python<'_>, edges: PyBackedBytes) -> PyResult<Self> {
+        let (tokenizer, keys) = py.detach(|| Tokenizer::from_rank_edges(&edges))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { tokenizer, audit_keys: Some(Arc::new(keys)), plain_scratch: Vec::new() })
     }
 
     fn copy_worker(&self, py: Python<'_>) -> Self {
-        Self { plain_scratch: Vec::new(), tokenizer: py.detach(|| self.tokenizer.halo_worker_clone()) }
+        Self { audit_keys: self.audit_keys.clone(), plain_scratch: Vec::new(), tokenizer: py.detach(|| self.tokenizer.halo_worker_clone()) }
     }
 
     /// A PLAIN page needs neither an intermediate Arrow text column nor a bounds table.
     /// A declined page releases its provisional outputs before Arrow retries the page.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(source, rows, nullable, expanded, rules, eos, blocked, capacity=None))]
     fn encode_fused<'py>(
         &mut self, py: Python<'py>, source: PyBackedBytes, rows: usize, nullable: bool,
-        expanded: usize, rules: &StockRules, eos: u32, blocked: PyBackedBytes,
+        expanded: usize, rules: &StockRules, eos: u32, blocked: PyBackedBytes, capacity: Option<usize>,
     ) -> PyResult<Option<(Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<u32>>)>> {
         let guard: &[u8; 8192] = blocked.as_ref().try_into()
             .map_err(|_| PyValueError::new_err("Invalid eligibility bitmap"))?;
-        if rows > 1_000_000 || expanded > 32 * 1024 * 1024 || i32::try_from(eos).is_err() {
+        if capacity == Some(0) || rows > 1_000_000 || expanded > 32 * 1024 * 1024 || i32::try_from(eos).is_err() {
             return Ok(None);
         }
         let page = py.detach(|| -> Result<_> {
@@ -315,14 +326,16 @@ impl ArrowTokenizer {
                             bytes.as_ptr(), bytes.len(), span.as_ptr(), 1, guard.as_ptr(), &mut hazard,
                         )
                     };
+                    let room = capacity.unwrap_or(usize::MAX);
+                    let end = ids.len().saturating_add(room);
                     if routed == 0 {
-                        rules.encode(tokenizer, text, &mut ids, usize::MAX);
+                        rules.encode(tokenizer, text, &mut ids, end);
                     } else if hazard != 0 {
-                        rules.encode_fragments(tokenizer, text, hazard as usize - 1, guard, &mut ids);
+                        rules.encode_fragments(tokenizer, text, hazard as usize - 1, guard, &mut ids, end);
                     } else {
-                        tokenizer.encode_halo_qwen_prefix(bytes, &mut ids, usize::MAX);
+                        tokenizer.encode_halo_qwen_prefix(bytes, &mut ids, room);
                     }
-                    ids.push(eos);
+                    if ids.len() < end { ids.push(eos); }
                     offsets.push(i32::try_from(ids.len())?);
                     Ok(())
                 },
@@ -333,7 +346,10 @@ impl ArrowTokenizer {
     }
 
     fn seed_equivalent(&self) -> bool {
-        self.tokenizer.halo_first_rank_seed_equivalent()
+        match &self.audit_keys {
+            Some(keys) => self.tokenizer.check_rank_keys(keys),
+            None => self.tokenizer.halo_first_rank_seed_equivalent(),
+        }
     }
 
     fn encode<'py>(&mut self, py: Python<'py>, text: &[u8]) -> Bound<'py, PyArray1<u32>> {
@@ -447,7 +463,7 @@ impl ArrowTokenizer {
                 .ok_or_else(|| PyValueError::new_err("Stock document span is outside the source"))?;
             let doc = std::str::from_utf8(doc)
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
-            rules.encode_fragments(&mut self.tokenizer, doc, hazard, blocked, &mut ids);
+            rules.encode_fragments(&mut self.tokenizer, doc, hazard, blocked, &mut ids, usize::MAX);
             ids.push(eos);
             offsets.push(i32::try_from(ids.len())
                 .map_err(|_| PyValueError::new_err("Stock tokens exceed the Arrow list offset range"))?);
@@ -480,6 +496,162 @@ impl ArrowTokenizer {
         Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<i32>>,
     )> {
         let lengths = input.as_slice()?;
+        let (ordered, row_lengths, row_offsets, bin_offsets) = bfd_layout(lengths, capacity)?;
+        Ok((ordered.into_pyarray(py), row_lengths.into_pyarray(py), row_offsets.into_pyarray(py), bin_offsets.into_pyarray(py)))
+    }
+
+    /// Write complete BFD groups straight from immutable private worker buffers.
+    /// The schema is the Arrow IPC message for two list<int32> fields.
+    #[staticmethod]
+    fn write_packed_shard<'py>(
+        py: Python<'py>, path: std::path::PathBuf, schema: PyBackedBytes,
+        groups: Vec<Vec<(PyReadonlyArray1<'py, i32>, PyReadonlyArray1<'py, u32>, usize, usize)>>,
+        capacity: i32,
+    ) -> PyResult<usize> {
+        use std::io::Write;
+        if !cfg!(target_endian = "little") || groups.is_empty() || capacity <= 0 {
+            return Err(PyValueError::new_err("invalid packed shard parameters"));
+        }
+        let mut work = Vec::with_capacity(groups.len());
+        for pieces in &groups {
+            let mut docs = Vec::new();
+            let mut lengths = Vec::new();
+            for (bounds, values, first, last) in pieces {
+                let ids = values.as_slice()?;
+                let offsets = bounds.as_slice()?.get(*first..=*last).filter(|_| first<=last)
+                    .ok_or_else(|| PyValueError::new_err("invalid packed row range"))?;
+                for pair in offsets.windows(2) {
+                    let doc = ids.get(pair[0] as usize..pair[1] as usize)
+                        .ok_or_else(|| PyValueError::new_err("invalid packed token offsets"))?;
+                    lengths.push(pair[1] - pair[0]);
+                    docs.push(doc);
+                }
+            }
+            if docs.is_empty() {
+                return Err(PyValueError::new_err("empty packed group"));
+            }
+            work.push((docs, lengths));
+        }
+        // groups retains the NumPy borrows throughout the detached writes.
+        py.detach(move || -> PyResult<usize> {
+            let mut file = std::fs::File::create_new(path)?;
+            file.write_all(&schema)?;
+            let mut accepted = 0;
+            for (docs, lengths) in work {
+                let (order, lens, offsets, bins) = bfd_layout(&lengths, capacity)?;
+                let indices: Vec<i32> = bins.iter().map(|&i| offsets[i as usize]).collect();
+                let count = *indices.last().unwrap() as usize;
+                let header = list_batch_message(bins.len() - 1, count, order.len());
+                let mut chunks = Vec::with_capacity(order.len() + 10);
+                use std::io::IoSlice;
+                chunks.push(IoSlice::new(&header));
+                chunks.push(IoSlice::new(int_bytes(&indices)));
+                append_padding(&mut chunks, indices.len());
+                for &i in &order {
+                    let doc = docs[i as usize];
+                    if !doc.is_empty() {
+                        chunks.push(IoSlice::new(id_bytes(doc)));
+                    }
+                }
+                append_padding(&mut chunks, count);
+                chunks.push(IoSlice::new(int_bytes(&bins)));
+                append_padding(&mut chunks, bins.len());
+                chunks.push(IoSlice::new(int_bytes(&lens)));
+                append_padding(&mut chunks, lens.len());
+                let mut remaining = &mut chunks[..];
+                while !remaining.is_empty() {
+                    match file.write_vectored(remaining) {
+                        Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+                        Ok(n) => IoSlice::advance_slices(&mut remaining, n),
+                        Err(e) if e.kind()==std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                accepted += order.len();
+            }
+            file.write_all(&[255,255,255,255,0,0,0,0])?;
+            Ok(accepted)
+        })
+    }
+
+    /// Gather one logical packing group from slices of any number of physical pages.
+    /// The source arrays live until the detached copy finishes. No page concatenation.
+    #[staticmethod]
+    fn pack_pages<'py>(
+        py: Python<'py>,
+        pieces: Vec<(PyReadonlyArray1<'py, i32>, PyReadonlyArray1<'py, u32>, usize, usize)>,
+        capacity: i32,
+    ) -> PyResult<(Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i32>>,
+                   Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<i32>>)> {
+        let mut docs = Vec::new();
+        let mut lengths = Vec::new();
+        for (bounds, values, start, stop) in &pieces {
+            let flat = values.as_slice()?;
+            let offsets = bounds.as_slice()?.get(*start..=*stop)
+                .filter(|_| start <= stop)
+                .ok_or_else(|| PyValueError::new_err("Invalid source row range"))?;
+            for win in offsets.windows(2) {
+                let span = flat.get(win[0] as usize..win[1] as usize)
+                    .ok_or_else(|| PyValueError::new_err("Invalid token offsets"))?;
+                docs.push(span);
+                lengths.push(win[1] - win[0]);
+            }
+        }
+        let (values, lengths, offsets, bins) = py.detach(move || -> PyResult<_> {
+            let (order, lengths, offsets, bins) = bfd_layout(&lengths, capacity)?;
+            let mut values = Vec::with_capacity(*offsets.last().unwrap() as usize);
+            for index in order {
+                values.extend_from_slice(docs[index as usize]);
+            }
+            Ok((values, lengths, offsets, bins))
+        })?;
+        Ok((values.into_pyarray(py), lengths.into_pyarray(py),
+            offsets.into_pyarray(py), bins.into_pyarray(py)))
+    }
+
+    /// Scatter flat IDs into the final independently computed packing order.
+    fn scatter<'py>(
+        &self,
+        offsets: PyReadonlyArray1<'py, i64>,
+        ids: PyReadonlyArray1<'py, u32>,
+        starts: PyReadonlyArray1<'py, i32>,
+        mut output: PyReadwriteArray1<'py, u32>,
+    ) -> PyResult<()> {
+        let offsets = offsets.as_slice()?;
+        let ids = ids.as_slice()?;
+        let starts = starts.as_slice()?;
+        let output = output.as_slice_mut()?;
+        if offsets.len() != starts.len() + 1 {
+            return Err(PyValueError::new_err("offset and destination counts differ"));
+        }
+        for (&start, window) in starts.iter().zip(offsets.windows(2)) {
+            let source = ids.get(window[0] as usize..window[1] as usize)
+                .ok_or_else(|| PyValueError::new_err("invalid source offsets"))?;
+            let start = start as usize;
+            let target = output.get_mut(start..start.saturating_add(source.len()))
+                .ok_or_else(|| PyValueError::new_err("invalid destination offset"))?;
+            target.copy_from_slice(source);
+        }
+        Ok(())
+    }
+
+}
+
+unsafe extern "C" {
+    fn halo_route_qwen_span_hazards(src: *const u8, size: usize, bounds: *const i64,
+                                    rows: usize, blocked: *const u8, out: *mut i64) -> i32;
+}
+
+#[pymodule]
+fn _halo_gigatoken(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ArrowTokenizer>()?;
+    module.add_class::<StockRules>()?;
+    Ok(())
+}
+
+
+fn bfd_layout(lengths: &[i32], capacity: i32)
+    -> PyResult<(Vec<i64>, Vec<i32>, Vec<i32>, Vec<i32>)> {
         if capacity < 1 || lengths.len() > i32::MAX as usize || lengths.iter().any(|&n| n < 0 || n > capacity) {
             return Err(PyValueError::new_err("invalid document length or packing capacity"));
         }
@@ -535,45 +707,60 @@ impl ArrowTokenizer {
             }
             bin_offsets.push(ordered.len() as i32);
         }
-        Ok((ordered.into_pyarray(py), row_lengths.into_pyarray(py), row_offsets.into_pyarray(py), bin_offsets.into_pyarray(py)))
-    }
-
-    /// Scatter flat IDs into the final independently computed packing order.
-    fn scatter<'py>(
-        &self,
-        offsets: PyReadonlyArray1<'py, i64>,
-        ids: PyReadonlyArray1<'py, u32>,
-        starts: PyReadonlyArray1<'py, i32>,
-        mut output: PyReadwriteArray1<'py, u32>,
-    ) -> PyResult<()> {
-        let offsets = offsets.as_slice()?;
-        let ids = ids.as_slice()?;
-        let starts = starts.as_slice()?;
-        let output = output.as_slice_mut()?;
-        if offsets.len() != starts.len() + 1 {
-            return Err(PyValueError::new_err("offset and destination counts differ"));
-        }
-        for (&start, window) in starts.iter().zip(offsets.windows(2)) {
-            let source = ids.get(window[0] as usize..window[1] as usize)
-                .ok_or_else(|| PyValueError::new_err("invalid source offsets"))?;
-            let start = start as usize;
-            let target = output.get_mut(start..start.saturating_add(source.len()))
-                .ok_or_else(|| PyValueError::new_err("invalid destination offset"))?;
-            target.copy_from_slice(source);
-        }
-        Ok(())
-    }
-
+        Ok((ordered, row_lengths, row_offsets, bin_offsets))
 }
 
-unsafe extern "C" {
-    fn halo_route_qwen_span_hazards(src: *const u8, size: usize, bounds: *const i64,
-                                    rows: usize, blocked: *const u8, out: *mut i64) -> i32;
+fn int_bytes(x: &[i32]) -> &[u8] {
+    // SAFETY: initialized i32s contain no padding. The shared byte view
+    // is bounded by the original slice and inherits its lifetime.
+    unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
 }
 
-#[pymodule]
-fn _halo_gigatoken(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<ArrowTokenizer>()?;
-    module.add_class::<StockRules>()?;
-    Ok(())
+fn id_bytes(x: &[u32]) -> &[u8] {
+    // SAFETY: initialized u32s contain no padding and remain borrowed.
+    unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
+}
+
+fn append_padding(chunks: &mut Vec<std::io::IoSlice<'_>>, words: usize) {
+    if words % 2 == 1 {
+        chunks.push(std::io::IoSlice::new(&[0;4]));
+    }
+}
+
+/// Arrow IPC V5, two non-null list<int32> columns, no compression.
+/// Each list and its child have an empty validity buffer. Each data
+/// buffer starts on an 8-byte boundary. Padding is excluded from length.
+fn list_batch_message(rows: usize, tokens: usize, docs: usize) -> Vec<u8> {
+    use arrow_ipc::{Buffer, FieldNode, RecordBatchBuilder, MessageBuilder, MessageHeader, MetadataVersion};
+    let mut fbb = flatbuffers::FlatBufferBuilder::with_capacity(512);
+    let nodes = [rows, tokens, rows, docs].map(|n| FieldNode::new(n as i64,0));
+    let mut body = 0i64;
+    let buffers = [0,rows+1,0,tokens,0,rows+1,0,docs].map(|n| {
+        let bytes = (n as i64)*4;
+        let buf = Buffer::new(body,bytes);
+        body += (bytes+7)&!7;
+        buf
+    });
+    let fields = fbb.create_vector(&nodes);
+    let desc = fbb.create_vector(&buffers);
+    let mut batch = RecordBatchBuilder::new(&mut fbb);
+    batch.add_length(rows as i64);
+    batch.add_nodes(fields);
+    batch.add_buffers(desc);
+    let union = batch.finish().as_union_value();
+    let mut msg = MessageBuilder::new(&mut fbb);
+    msg.add_version(MetadataVersion::V5);
+    msg.add_header_type(MessageHeader::RecordBatch);
+    msg.add_bodyLength(body);
+    msg.add_header(union);
+    let root = msg.finish();
+    fbb.finish(root,None);
+    let bytes = fbb.finished_data();
+    let n = (bytes.len()+7)&!7;
+    let mut header = Vec::with_capacity(8+n);
+    header.extend_from_slice(&u32::MAX.to_le_bytes());
+    header.extend_from_slice(&(n as u32).to_le_bytes());
+    header.extend_from_slice(bytes);
+    header.resize(n+8,0);
+    header
 }
