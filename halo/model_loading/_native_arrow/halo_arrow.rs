@@ -272,6 +272,7 @@ fn load_raw_qwen(source: &[u8], audited_reachable: bool, parallel: bool) -> Resu
 #[pyclass]
 struct ArrowTokenizer {
     tokenizer: Tokenizer,
+    audit_keys: Option<Arc<Vec<u128>>>,
     plain_scratch: Vec<u8>,
 }
 
@@ -280,11 +281,18 @@ impl ArrowTokenizer {
     #[new]
     #[pyo3(signature=(source, audited_reachable=false, parallel=false))]
     fn new(py: Python<'_>, source: PyBackedBytes, audited_reachable: bool, parallel: bool) -> PyResult<Self> {
-        Ok(Self { plain_scratch: Vec::new(), tokenizer: py.detach(|| load_raw_qwen(&source, audited_reachable, parallel)).map_err(|error| PyValueError::new_err(error.to_string()))? })
+        Ok(Self { audit_keys: None, plain_scratch: Vec::new(), tokenizer: py.detach(|| load_raw_qwen(&source, audited_reachable, parallel)).map_err(|error| PyValueError::new_err(error.to_string()))? })
+    }
+
+    #[staticmethod]
+    fn _from_rank_edges(py: Python<'_>, edges: PyBackedBytes) -> PyResult<Self> {
+        let (tokenizer, keys) = py.detach(|| Tokenizer::from_rank_edges(&edges))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { tokenizer, audit_keys: Some(Arc::new(keys)), plain_scratch: Vec::new() })
     }
 
     fn copy_worker(&self, py: Python<'_>) -> Self {
-        Self { plain_scratch: Vec::new(), tokenizer: py.detach(|| self.tokenizer.halo_worker_clone()) }
+        Self { audit_keys: self.audit_keys.clone(), plain_scratch: Vec::new(), tokenizer: py.detach(|| self.tokenizer.halo_worker_clone()) }
     }
 
     /// A PLAIN page needs neither an intermediate Arrow text column nor a bounds table.
@@ -338,7 +346,10 @@ impl ArrowTokenizer {
     }
 
     fn seed_equivalent(&self) -> bool {
-        self.tokenizer.halo_first_rank_seed_equivalent()
+        match &self.audit_keys {
+            Some(keys) => self.tokenizer.check_rank_keys(keys),
+            None => self.tokenizer.halo_first_rank_seed_equivalent(),
+        }
     }
 
     fn encode<'py>(&mut self, py: Python<'py>, text: &[u8]) -> Bound<'py, PyArray1<u32>> {

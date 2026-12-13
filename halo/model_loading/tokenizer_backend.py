@@ -206,6 +206,19 @@ def _qwen_raw_text_runtime_supported() -> bool:
     )
 
 
+class _VerifiedQwenAsset(tuple):
+    """An immutable binding between the verified source and the loader.
+
+    Only the validated file reader creates this type. On serialization,
+    revert to a plain tuple so another process always revalidates it.
+    """
+
+    __slots__ = ()
+
+    def __reduce__(self):
+        return tuple, (tuple(self),)
+
+
 def read_local_qwen_tokenizer_files(model_path: str) -> tuple[Path, bytes, dict[str, Any]] | None:
     """Read the audited local JSON assets, including the tokenizer configuration."""
     root = Path(model_path)
@@ -226,7 +239,7 @@ def read_local_qwen_tokenizer_files(model_path: str) -> tuple[Path, bytes, dict[
             files[name] = data
     except OSError:
         return None
-    return root, files["tokenizer.json"], json.loads(files["tokenizer_config.json"])
+    return _VerifiedQwenAsset((root, files["tokenizer.json"], json.loads(files["tokenizer_config.json"])))
 
 
 def _configure_qwen_backend(backend: Tokenizer) -> None:

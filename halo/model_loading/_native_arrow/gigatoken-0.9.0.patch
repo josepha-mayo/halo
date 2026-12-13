@@ -142,7 +142,7 @@
 -        Self::from_tables(merges, None, vocab, byte_remapping)
 +        Self::from_tables(merges, None, vocab, byte_remapping, false, false)
      }
- 
+
      /// Construct from an explicit-rank merge table (`ranked_merge_key(a, b)`
 @@ -282,7 +282,7 @@
          byte_remapping: Option<ByteRemapping>,
@@ -151,7 +151,7 @@
 -        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping)
 +        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping, false, false)
      }
- 
+
      /// Shared construction tail ([`Self::new`], [`Self::new_ranked`] and
 @@ -295,30 +295,47 @@
          ranked_merges: Option<RankedMerges>,
@@ -221,9 +221,9 @@
          Tokenizer {
              merges: Arc::new(merges),
              pair_ranks,
-@@ -614,7 +631,125 @@
+@@ -614,7 +631,231 @@
          }
- 
+
          let byte_remapping = ByteRemapping::from_byte_vocab(&vocab)?;
 -        Ok(Self::from_tables(merges, None, vocab, byte_remapping))
 +        Ok(Self::from_tables(merges, None, vocab, byte_remapping, false, false))
@@ -280,6 +280,112 @@
 +            add_prefix_space: self.add_prefix_space,
 +            ignore_merges: self.ignore_merges,
 +        }
++    }
++
++    /// Build an encode-only Qwen tokenizer. The input is the byte permutation
++    /// followed by pairs of little-endian parent IDs in original merge order.
++    pub(crate) fn from_rank_edges(bytes: &[u8]) -> Result<(Self, Vec<u128>)> {
++        eyre::ensure!(bytes.len() == 1211352, "bad Qwen rank graph size");
++        let (alphabet, edges) = bytes.split_at(256);
++        let n = 256 + edges.len() / 8;
++        let mut mapping = vec![TokenId(u32::MAX); 256];
++        let mut keys = Vec::with_capacity(n);
++        for (id, &b) in alphabet.iter().enumerate() {
++            let dst = &mut mapping[b as usize];
++            eyre::ensure!(dst.0 == u32::MAX, "duplicate byte");
++            *dst = TokenId(id as u32);
++            keys.push((1u128 << 120) | b as u128);
++        }
++        let pairs = || edges.chunks_exact(8).enumerate().map(|(i, pair)| {
++            let a = u32::from_le_bytes(pair[..4].try_into().unwrap());
++            let b = u32::from_le_bytes(pair[4..].try_into().unwrap());
++            (a, b, i as u32 + 256)
++        });
++        let ranks = || -> Result<PairRankTable> {
++            let dense_log2 = 11;
++            let mut dense = vec![u32::MAX; 1 << (2 * dense_log2)];
++            let size = (n * 2).next_power_of_two();
++            let mask = size - 1;
++            let shift = 64 - size.trailing_zeros();
++            let mut slots = vec![u64::MAX; size];
++            for (a, b, id) in pairs() {
++                eyre::ensure!(a < id && b < id, "forward edge");
++                if (a | b) >> dense_log2 == 0 {
++                    dense[((a << dense_log2) | b) as usize] = id;
++                }
++                let key = ((a as u64) << 21) | b as u64;
++                let mut j = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize;
++                let mut distance = 0;
++                while slots[j] != u64::MAX {
++                    eyre::ensure!(slots[j] >> 21 != key && distance < 64, "bad rank collision");
++                    j = (j + 1) & mask;
++                    distance += 1;
++                }
++                slots[j] = (key << 21) | id as u64;
++            }
++            Ok(PairRankTable {
++                dense: dense.into_boxed_slice(), dense_log2,
++                slots: slots.into_boxed_slice(), mask, shift,
++            })
++        };
++        let (table, cache) = std::thread::scope(|scope| -> Result<_> {
++            let rank_task = scope.spawn(ranks);
++            const DATA: u128 = (1u128 << 120) - 1;
++            for (a, b, id) in pairs() {
++                eyre::ensure!(a < id && b < id, "invalid token parent");
++                let left = keys[a as usize];
++                let right = keys[b as usize];
++                let width = left >> 120;
++                let len = width + (right >> 120);
++                // An overlength parent cannot produce a short descendant.
++                let key = if left == 0 || right == 0 || len > 15 {
++                    0
++                } else {
++                    (len << 120) | (left & DATA) | ((right & DATA) << (8 * width))
++                };
++                keys.push(key);
++            }
++            let mut cache = ShortPretokenCache::with_at_least(n, 0);
++            for (id, &key) in keys.iter().enumerate() {
++                if key == 0 { continue; }
++                let (val, ext) = pack_val_inline(&[TokenId(id as u32)]).unwrap();
++                cache.insert(key, pretoken_key_hash(key), val, ext);
++            }
++            Ok((rank_task.join().expect("rank builder")?, cache))
++        })?;
++        let tokenizer = Self {
++            merges: Arc::new(HashMap::default()),
++            pair_ranks: Some(Arc::new(table)),
++            ranked_merges: None,
++            vocab_inv: Arc::new(HashMap::default()),
++            vocab: Arc::new(Vec::new()),
++            byte_remapping: Some(ByteRemapping { mapping }),
++            token_arena: Vec::new(),
++            pretoken_cache: cache,
++            pretoken_cache_long: HashMap::default(),
++            merge_scratch: MergeScratch::default(),
++            symbol_scratch: Vec::new(),
++            pretokenizer_type: PretokenizerType::Qwen2,
++            added_tokens: Vec::new(),
++            added_matcher: None,
++            normalize_nfc: false,
++            add_prefix_space: false,
++            ignore_merges: false,
++        };
++        Ok((tokenizer, keys))
++    }
++
++    pub(crate) fn check_rank_keys(&self, keys: &[u128]) -> bool {
++        let mut scratch = [TokenId(0); SHORT_MERGE_MAX];
++        keys.len() == 151643 && keys.iter().enumerate().all(|(id, &key)| {
++            if key == 0 { return true; }
++            let buf = key.to_le_bytes();
++            let bytes = &buf[..buf[15] as usize];
++            let n = Self::merge_short(
++                self.byte_remapping.as_ref(), self.pair_ranks.as_deref(), &self.merges, bytes, &mut scratch,
++            );
++            n == 1 && scratch[0].0 as usize == id
++        })
 +    }
 +
 +    pub(crate) fn from_halo_tables(
@@ -346,9 +452,9 @@
 +        }
 +        out.truncate(limit);
      }
- 
+
      /// Create a new tokenizer sharing the same model data but with a
-@@ -1063,6 +1198,52 @@
+@@ -1063,6 +1304,52 @@
          }
      }
 
@@ -401,7 +507,7 @@
      /// Probe-and-emit for one chunk: branchless flat emit with a single
      /// rare data-dependent branch per pretoken. Every iteration stores the
      /// probed value's four token lanes unconditionally at the write cursor
-@@ -1087,6 +1268,11 @@
+@@ -1087,6 +1374,11 @@
          out: &mut Vec<u32>,
          mut record: impl FnMut(usize, usize),
      ) {
