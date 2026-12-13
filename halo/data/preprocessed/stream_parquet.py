@@ -776,16 +776,40 @@ def _packed_groups(encoded):
 def _write_packed_pages(pool, encode, pages, workers, capacity, scratch):
     """Overlap bounded input, ordered BFD groups and contiguous Arrow shards."""
     def ordered():
-        indices = iter(range(len(pages)))
-        pending = deque(pool.submit(encode, i) for i in islice(indices, 2 * workers))
-        while pending:
-            index, result = pending.popleft().result()
-            following = next(indices, None)
-            if following is not None:
-                pending.append(pool.submit(encode, following))
-            yield result
+        # Expensive pages can strand workers in the final group. Start
+        # larger pages first within one wave, with a second wave queued.
+        # Consume only the original page order so BFD ties are unchanged.
+        def weight(i):
+            frame = pages[i]
+            dictionary = frame.dictionary
+            return frame.page.uncompressed + (
+                dictionary.uncompressed if dictionary is not None and frame.page.encoding != 0 else 0
+            )
+
+        pending = {}
+        for begin in range(0, len(pages), workers):
+            end = min(begin + workers, len(pages))
+            if not begin:
+                for i in sorted(range(end), key=weight, reverse=True):
+                    pending[i] = pool.submit(encode, i)
+            following = range(end, min(end + workers, len(pages)))
+            for i in sorted(following, key=weight, reverse=True):
+                pending[i] = pool.submit(encode, i)
+            for i in range(begin, end):
+                _, result = pending.pop(i).result()
+                yield result
+
+    # Let Arrow serialize the exact list item names and nullability.
+    # Each writer gathers immutable source slices in the original BFD
+    # order directly into the stream, avoiding an ID-sized staging array.
+    direct = hasattr(ArrowTokenizer, "write_packed_shard") and np.little_endian
+    if direct:
+        column = pa.list_(pa.int32())
+        schema = pa.schema([("input_ids", column), ("seq_lengths", column)]).serialize().to_pybytes()
 
     def write(path, groups):
+        if direct:
+            return ArrowTokenizer.write_packed_shard(path, schema, groups, capacity)
         count = 0
         with ExitStack() as stack:
             writer = None
@@ -798,24 +822,36 @@ def _write_packed_pages(pool, encode, pages, workers, capacity, scratch):
                 count += len(lengths)
         return count
 
+    def materialize(path, batch):
+        # Mapping only after the stream has closed lets readers validate
+        # the EOS marker and keeps all work inside the preparation timer.
+        count = write(path, batch)
+        return count, MemoryMappedTable.from_file(str(path))
+
+    # One map per shard, ordered by submission even if writers finish
+    # out of order. Limit the outstanding groups as well as the read-ahead.
     outputs = []
     accepted = 0
     lanes = min(4, max(1, workers // 3))
     with ThreadPoolExecutor(max_workers=lanes) as writers:
         groups = _packed_groups(ordered())
         pending = deque()
-        while batch := list(islice(groups, 4)):
-            path = Path(scratch) / f"fused-{len(outputs):06d}.arrow"
-            outputs.append(path)
-            pending.append(writers.submit(write, path, batch))
-            if len(pending) >= 2 * lanes:
-                accepted += pending.popleft().result()
-        accepted += sum(task.result() for task in pending)
+        while batch := list(islice(groups, 8)):
+            path = Path(scratch) / f"fused-{len(outputs) + len(pending):06d}.arrow"
+            pending.append(writers.submit(materialize, path, batch))
+            if len(pending) >= lanes + 1:
+                count, table = pending.popleft().result()
+                outputs.append(table)
+                accepted += count
+        for task in pending:
+            count, table = task.result()
+            outputs.append(table)
+            accepted += count
     if not accepted:
         raise ValueError("Every example in the 'train' split was dropped during tokenization.")
     report_rejected_rows(sum(p.page.rows for p in pages), accepted, "streaming tokenization of 'train' (raw text)")
     logger.info("Fused %d accepted documents into %d BFD shards", accepted, len(outputs))
-    return _materialize_tokenized_shards(outputs)
+    return Dataset(concat_tables(outputs))
 
 
 def fuse_packed(parquet, config, asset, scratch):

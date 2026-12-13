@@ -489,6 +489,80 @@ impl ArrowTokenizer {
         Ok((ordered.into_pyarray(py), row_lengths.into_pyarray(py), row_offsets.into_pyarray(py), bin_offsets.into_pyarray(py)))
     }
 
+    /// Write complete BFD groups straight from immutable private worker buffers.
+    /// The schema is the Arrow IPC message for two list<int32> fields.
+    #[staticmethod]
+    fn write_packed_shard<'py>(
+        py: Python<'py>, path: std::path::PathBuf, schema: PyBackedBytes,
+        groups: Vec<Vec<(PyReadonlyArray1<'py, i32>, PyReadonlyArray1<'py, u32>, usize, usize)>>,
+        capacity: i32,
+    ) -> PyResult<usize> {
+        use std::io::Write;
+        if !cfg!(target_endian = "little") || groups.is_empty() || capacity <= 0 {
+            return Err(PyValueError::new_err("invalid packed shard parameters"));
+        }
+        let mut work = Vec::with_capacity(groups.len());
+        for pieces in &groups {
+            let mut docs = Vec::new();
+            let mut lengths = Vec::new();
+            for (bounds, values, first, last) in pieces {
+                let ids = values.as_slice()?;
+                let offsets = bounds.as_slice()?.get(*first..=*last).filter(|_| first<=last)
+                    .ok_or_else(|| PyValueError::new_err("invalid packed row range"))?;
+                for pair in offsets.windows(2) {
+                    let doc = ids.get(pair[0] as usize..pair[1] as usize)
+                        .ok_or_else(|| PyValueError::new_err("invalid packed token offsets"))?;
+                    lengths.push(pair[1] - pair[0]);
+                    docs.push(doc);
+                }
+            }
+            if docs.is_empty() {
+                return Err(PyValueError::new_err("empty packed group"));
+            }
+            work.push((docs, lengths));
+        }
+        // groups retains the NumPy borrows throughout the detached writes.
+        py.detach(move || -> PyResult<usize> {
+            let mut file = std::fs::File::create_new(path)?;
+            file.write_all(&schema)?;
+            let mut accepted = 0;
+            for (docs, lengths) in work {
+                let (order, lens, offsets, bins) = bfd_layout(&lengths, capacity)?;
+                let indices: Vec<i32> = bins.iter().map(|&i| offsets[i as usize]).collect();
+                let count = *indices.last().unwrap() as usize;
+                let header = list_batch_message(bins.len() - 1, count, order.len());
+                let mut chunks = Vec::with_capacity(order.len() + 10);
+                use std::io::IoSlice;
+                chunks.push(IoSlice::new(&header));
+                chunks.push(IoSlice::new(int_bytes(&indices)));
+                append_padding(&mut chunks, indices.len());
+                for &i in &order {
+                    let doc = docs[i as usize];
+                    if !doc.is_empty() {
+                        chunks.push(IoSlice::new(id_bytes(doc)));
+                    }
+                }
+                append_padding(&mut chunks, count);
+                chunks.push(IoSlice::new(int_bytes(&bins)));
+                append_padding(&mut chunks, bins.len());
+                chunks.push(IoSlice::new(int_bytes(&lens)));
+                append_padding(&mut chunks, lens.len());
+                let mut remaining = &mut chunks[..];
+                while !remaining.is_empty() {
+                    match file.write_vectored(remaining) {
+                        Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+                        Ok(n) => IoSlice::advance_slices(&mut remaining, n),
+                        Err(e) if e.kind()==std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                accepted += order.len();
+            }
+            file.write_all(&[255,255,255,255,0,0,0,0])?;
+            Ok(accepted)
+        })
+    }
+
     /// Gather one logical packing group from slices of any number of physical pages.
     /// The source arrays live until the detached copy finishes. No page concatenation.
     #[staticmethod]
@@ -623,4 +697,59 @@ fn bfd_layout(lengths: &[i32], capacity: i32)
             bin_offsets.push(ordered.len() as i32);
         }
         Ok((ordered, row_lengths, row_offsets, bin_offsets))
+}
+
+fn int_bytes(x: &[i32]) -> &[u8] {
+    // SAFETY: initialized i32s contain no padding. The shared byte view
+    // is bounded by the original slice and inherits its lifetime.
+    unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
+}
+
+fn id_bytes(x: &[u32]) -> &[u8] {
+    // SAFETY: initialized u32s contain no padding and remain borrowed.
+    unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
+}
+
+fn append_padding(chunks: &mut Vec<std::io::IoSlice<'_>>, words: usize) {
+    if words % 2 == 1 {
+        chunks.push(std::io::IoSlice::new(&[0;4]));
+    }
+}
+
+/// Arrow IPC V5, two non-null list<int32> columns, no compression.
+/// Each list and its child have an empty validity buffer. Each data
+/// buffer starts on an 8-byte boundary. Padding is excluded from length.
+fn list_batch_message(rows: usize, tokens: usize, docs: usize) -> Vec<u8> {
+    use arrow_ipc::{Buffer, FieldNode, RecordBatchBuilder, MessageBuilder, MessageHeader, MetadataVersion};
+    let mut fbb = flatbuffers::FlatBufferBuilder::with_capacity(512);
+    let nodes = [rows, tokens, rows, docs].map(|n| FieldNode::new(n as i64,0));
+    let mut body = 0i64;
+    let buffers = [0,rows+1,0,tokens,0,rows+1,0,docs].map(|n| {
+        let bytes = (n as i64)*4;
+        let buf = Buffer::new(body,bytes);
+        body += (bytes+7)&!7;
+        buf
+    });
+    let fields = fbb.create_vector(&nodes);
+    let desc = fbb.create_vector(&buffers);
+    let mut batch = RecordBatchBuilder::new(&mut fbb);
+    batch.add_length(rows as i64);
+    batch.add_nodes(fields);
+    batch.add_buffers(desc);
+    let union = batch.finish().as_union_value();
+    let mut msg = MessageBuilder::new(&mut fbb);
+    msg.add_version(MetadataVersion::V5);
+    msg.add_header_type(MessageHeader::RecordBatch);
+    msg.add_bodyLength(body);
+    msg.add_header(union);
+    let root = msg.finish();
+    fbb.finish(root,None);
+    let bytes = fbb.finished_data();
+    let n = (bytes.len()+7)&!7;
+    let mut header = Vec::with_capacity(8+n);
+    header.extend_from_slice(&u32::MAX.to_le_bytes());
+    header.extend_from_slice(&(n as u32).to_le_bytes());
+    header.extend_from_slice(bytes);
+    header.resize(n+8,0);
+    header
 }
