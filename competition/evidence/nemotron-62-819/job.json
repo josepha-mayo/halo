@@ -1,0 +1,14 @@
+{
+  "id": "6b1d5cdecc12545d6565b47d",
+  "job": "https://huggingface.co/jobs/josephmayo/6b1d5cdecc12545d6565b47d",
+  "stage": "COMPLETED",
+  "created": "2026-12-12T14:40:30.709Z",
+  "finished": "2026-12-12T14:46:06.783Z",
+  "flavor": "rtx-pro-6000",
+  "timeout_s": 480,
+  "elapsed_s": 336.074,
+  "usd_per_minute": 0.045833,
+  "elapsed_estimate_usd": 0.25672132736666664,
+  "timeout_estimate_usd": 0.366664,
+  "estimate_note": "Elapsed time includes any queue and provisioning. Not an invoice."
+}

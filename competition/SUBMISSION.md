@@ -1,21 +1,37 @@
-# Native Nemotron tokenization
+# Nemotron 3.5 Lightning full-document tokenization
 
-Team lead: @josepha-mayo
+- Track: opt-nemotron
+- Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+- Category: tokenization
+- Reference row: nemotron-3.5-lightning-tokenization-cpu16
+- Best-use tracks: none
+- Team lead: @josepha-mayo
+- Branch of the public fork that holds the final code: opt-nemotron-batched-text
 
-- Track `opt-nemotron`
-- Category `tokenization`
-- Reference row `nemotron-3.5-lightning-tokenization-cpu16`
-- Model: [nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16)
-- Submission branch [`opt-nemotron-batched-text`](https://github.com/josepha-mayo/halo/tree/opt-nemotron-batched-text)
+## What changed and why
 
-The stock Halo benchmark measured **62.085×** on RTX PRO 6000. Median tokenization took **0.351 s** against **21.797 s** stock. Both output digests matched on all eight launches over the same 100,000 documents.
+The native encoder builds its tables from spelling offsets and ranked merge triples derived from the pinned tokenizer. It verifies the original tokenizer and the index before use. Workers decode independent Parquet frames, cache exact short keys in 16-byte entries, and return IDs in source order. Input fingerprinting overlaps initialization and encoding.
 
-Halo stores exact short pretoken keys and up to two token IDs in a 16-byte entry. Longer keys use the ordinary inline lookup. The pipeline computes the full-file Parquet fingerprint while initializing the tokenizer and processing frames.
+## Result
 
-[Stock Halo rerun and exact digests](RERUN.md) · [Official result](evidence/nemotron-fingerprint-overlap/reference/result.json)
+**62.819× stock**. Median throughput rose from 4,815,931.1 to 302,530,155.2 text tokens per second on the whole sample of 100,000 FineWeb-Edu documents. One RTX 6000 PRO host used 16 pinned CPUs, one discarded warm-up per side and three interleaved cold runs per side. Full document lengths vary. No training batch or seed applies.
 
-The judges can rerun the stock `compare.py measure nemotron-3.5-lightning-tokenization-cpu16` command on the pinned image and baseline in [RERUN.md](RERUN.md). This is CPU tokenization on one fixed sample, not a training-step speedup. The extension builds on Gigatoken 0.9.0 (MIT); upstream notices are retained. [Public writeup](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/nemotron-62.md).
+## How to reproduce
 
-## Final selection
+```bash
+python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-tokenization-cpu16
+```
 
-@josepha-mayo selected this version for final review on 2026-12-09.
+Allow about 5.602 minutes for the paired comparison. [Stock rerun and exact hashes](RERUN.md) · [Official report](evidence/nemotron-62-819/official-report.txt) · [Public writeup](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/nemotron-62-819.md)
+
+## What it builds on
+
+- https://pypi.org/project/gigatoken/0.9.0/
+
+## Limits
+
+Measured on one pinned tokenizer and the FineWeb-Edu sample. CPU tokenization excludes packing and training. The index adds 4,281,892 bytes to the checkout.
+
+## Acknowledgment
+
+- Rules read and accepted by: @josepha-mayo, 2026-12-03
