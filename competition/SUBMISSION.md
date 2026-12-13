@@ -1,45 +1,25 @@
-# Submission
+# Exact streamed GPT-OSS data preparation
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
+Team lead: @josepha-mayo  
+White Circle Halo Competition · `opt-gpt-oss` · `data-processing` · `openai/gpt-oss-20b`  
+Public fork branch: `opt-gpt-oss-data-processing` · Reference row: `gpt-oss-20b-data-processing-cpu16`
 
-## Track
+The official comparator measured **25.286× over stock Halo**: 23.137 s → 0.915 s, at 4,322.1 → 109,289.6 input rows/s. The clock covers raw input, tokenizer loading, tokenization, packing and Arrow write/read-back. We used 100,000 FineWeb-Edu documents, one discarded warm-up and three measured launches per side on 16 pinned CPUs in the stock Halo 1.3.1 image. The host GPU was an RTX PRO 6000; the benchmark itself used CPUs. The official input, ordered batch digest, cold-launch and whole-launch checks passed.
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+## Method
 
-## What changed and why
+Streams pinned FineWeb-Edu Parquet pages through native GPT-OSS BPE, preserves ordered packing, and writes and reopens the same Arrow output. Inputs outside the verified fast-path constraints fall back to Halo. It reuses the public Nemotron Parquet ingestion path and keeps the ordinary Halo/PyArrow fallback. The pin, predicate and output order determine when the fast path is valid, not any training target or precomputed token IDs.
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+## Reproduce
 
-## Result
-
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
-
-## How to reproduce
-
-```bash
-# the one command from run.command in submission.yaml
+```sh
+python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-data-processing-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Compare stock `f46dfdbb0bd1217101ed308fd449485d0602d01e` and this branch on one host using the unchanged kit with three repeats. See [official report](evidence/gpt-oss-v22/official-report.txt) and [result JSON](evidence/gpt-oss-v22/result.json).
 
-## What it builds on
+## Limits and acknowledgment
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Only this reference dataset, tokenizer and data-preparation workload are measured; this is not training-step speed. The baseline is stock Halo, not another optimized implementation. Reuses [prior Nemotron ingestion code](https://github.com/josepha-mayo/halo/tree/a99625b58a880958546e7bdaa6f3d3b37d337160/halo/data/preprocessed). Codex assisted.
 
-## Limits
-
-<!-- Where it does not help, what it costs, what you did not test. -->
-
-## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @josepha-mayo, 2026-12-03

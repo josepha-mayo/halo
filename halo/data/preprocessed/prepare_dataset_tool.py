@@ -20,6 +20,8 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.preprocessed.gptoss_deferred import DeferredGptOssTokenizer, defer_gptoss_tokenizer
+from halo.data.preprocessed.parquet_text_source import load_flat_text_parquet
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -83,7 +85,9 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    tokenizer = defer_gptoss_tokenizer(config)
+    if tokenizer is None:
+        tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
@@ -107,11 +111,13 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
-def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
+def load_input_dataset(args: PrepareDatasetArguments, *, direct: bool = False) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    dataset = load_flat_text_parquet(args.input) if direct and not args.test_size else None
+    if dataset is None:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -345,7 +351,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
         tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        dataset = load_input_dataset(args, direct=type(tokenizer_or_processor) is DeferredGptOssTokenizer)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

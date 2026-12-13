@@ -129,6 +129,20 @@ def _tokenize_splits(
     for split, split_data in splits.items():
         if split_data is None:
             continue
+        if not config.is_vlm and config.mode == "text":
+            from halo.data.preprocessed.gptoss_direct import try_direct
+
+            direct = try_direct(split_data, tokenizer_or_processor, config, resolve_map_num_proc(config.num_proc))
+            if direct is not None:
+                tokenized[split] = direct
+                continue
+            from halo.data.preprocessed.parquet_text_source import ParquetTextTable
+            from halo.data.preprocessed.gptoss_deferred import DeferredGptOssTokenizer
+
+            if isinstance(split_data.data, ParquetTextTable):
+                split_data = split_data.data.materialize_dataset()
+            if type(tokenizer_or_processor) is DeferredGptOssTokenizer:
+                tokenizer_or_processor = tokenizer_or_processor.materialize()
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
             rows = coordinated_pack(
@@ -176,7 +190,9 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        from halo.data.preprocessed.gptoss_direct import save_direct
+        if not save_direct(splits, output_dir):
+            DatasetDict(splits).save_to_disk(output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
