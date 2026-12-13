@@ -1,6 +1,8 @@
 # Qwen3 full-document tokenization at 114.154× stock Halo
 
-Team lead [@josepha-mayo](https://github.com/josepha-mayo) · Halo opt-hf
+Team lead: @josepha-mayo
+
+[Submission](https://github.com/josepha-mayo/halo/blob/opt-hf-tokenization-evidence/competition/submission.yaml) · [Stock rerun](https://github.com/josepha-mayo/halo/blob/opt-hf-tokenization-evidence/competition/RERUN.md) · [Eight launch records](https://github.com/josepha-mayo/halo/blob/opt-hf-tokenization-evidence/competition/evidence/qwen-114/launches.json) · [Official report](https://github.com/josepha-mayo/halo/blob/opt-hf-tokenization-evidence/competition/evidence/qwen-114/official-report.txt)
 
 On the official Halo `qwen3-4b-tokenization-cpu16` row, the median time to load and tokenize 100,000 FineWeb-Edu documents fell from **26.023682 s to 227.970 ms**. The output contained 103,997,880 token IDs. The benchmark used 16 pinned logical CPUs on a single Hugging Face RTX PRO 6000 host. This result covers full-document tokenization. It excludes sequence packing, training and GPU execution.
 
@@ -41,7 +43,21 @@ Run from the clean measured revision in the stock `public.ecr.aws/whitecircle/ha
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16
 ```
 
-The measured revision is `f7e61cd22e67d44642b1effccccdb22fbe953ad5`. The upstream base is `f954f04cc568610049f7ce008da531ad5d620661`. For the paired stock run use the commands in `competition/RERUN.md`. The official result and timings are under `competition/evidence/qwen-114/`.
+The measured revision is `f7e61cd22e67d44642b1effccccdb22fbe953ad5`. The upstream base is `f954f04cc568610049f7ce008da531ad5d620661`. Run this paired comparison in a fresh container.
+
+```bash
+set -euo pipefail
+scratch=$(mktemp -d)
+git clone --single-branch --branch opt-hf-tokenization-evidence https://github.com/josepha-mayo/halo.git "$scratch/halo"
+cd "$scratch/halo"
+base=f954f04cc568610049f7ce008da531ad5d620661
+git checkout --detach f7e61cd22e67d44642b1effccccdb22fbe953ad5
+git diff --exit-code "$base" -- scripts/benchmarks/reference tests/common
+export PYTHONPATH="$PWD" HF_HOME="$scratch/hf" HF_HUB_DISABLE_IMPLICIT_TOKEN=1 PYTHONDONTWRITEBYTECODE=1
+cpus=$(python -c 'import os; c=sorted(os.sched_getaffinity(0)); assert len(c)>=16; print(",".join(map(str,c[:16])))')
+taskset -c "$cpus" python scripts/benchmarks/reference/compare.py run qwen3-4b-tokenization-cpu16 --base "$base" --root "$scratch/reference" --out "$scratch/ab" --timeout 90
+python scripts/benchmarks/reference/compare.py report "$scratch/ab"
+```
 
 | SHA-256 | Expected value |
 |---|---|

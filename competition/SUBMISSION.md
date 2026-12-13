@@ -1,6 +1,4 @@
-# Submission
-
-## Track
+# Qwen3 full-document tokenization
 
 - Track: opt-hf
 - Model: Qwen/Qwen3-4B-Instruct-2507
@@ -12,11 +10,11 @@
 
 ## What changed and why
 
-The loader verifies the original tokenizer and a compact graph of merge parents. It constructs the rank table and short keys directly from those parents while workers read pages. Each worker streams a compressed Parquet page into bounded Snappy windows and emits token IDs as complete documents become available. The decoder reads ahead across several tags while applying copies in order. The native encoder probes multiple cache entries with AVX2, checks the full keys and computes misses with Qwen BPE. Unsupported pages fall back to Arrow. The coordinator returns the completed Arrow tables in source order.
+The loader verifies the tokenizer and its merge graph, then builds rank tables while workers read Parquet pages. Each worker streams Snappy into a bounded window and tokenizes completed documents. The AVX2 lookup verifies full keys, and the coordinator restores source order before returning Arrow arrays.
 
 ## Result
 
-The whole sample rose from 3,996,278.5 to 456,191,381.9 text tokens per second, **114.154× stock**. The reference row uses 100,000 FineWeb-Edu documents, 16 pinned CPUs, one discarded warm-up per side and three interleaved measurements per side. The full documents have variable lengths. No training batch or seed applies.
+**114.154× stock**. Median throughput rose from 3,996,278.5 to 456,191,381.9 text tokens per second on the whole sample of 100,000 FineWeb-Edu documents. One RTX 6000 PRO host used 16 pinned CPUs, one discarded warm-up per side and three interleaved cold runs per side. Full document lengths vary. No training batch or seed applies.
 
 ## How to reproduce
 
@@ -24,7 +22,7 @@ The whole sample rose from 3,996,278.5 to 456,191,381.9 text tokens per second, 
 python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16
 ```
 
-Use one RTX 6000 PRO host. Allow six minutes for the full comparison. [Rerun and hashes](RERUN.md) · [Official report](evidence/qwen-114/official-report.txt) · [Writeup](WRITEUP.md)
+Allow about 6.0 minutes for the paired comparison. [Stock rerun and exact hashes](RERUN.md) · [Official report](evidence/qwen-114/official-report.txt) · [Public writeup](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/qwen-114.md)
 
 ## What it builds on
 

@@ -23,4 +23,3 @@ result:
   - label: whole sample
     baseline: 3996278.5
     value: 456191381.9
-
