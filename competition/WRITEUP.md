@@ -1,5 +1,7 @@
 # Qwen3 full-document tokenization at 114.154× stock Halo
 
+Team lead [@josepha-mayo](https://github.com/josepha-mayo) · Halo opt-hf
+
 On the official Halo `qwen3-4b-tokenization-cpu16` row, the median time to load and tokenize 100,000 FineWeb-Edu documents fell from **26.023682 s to 227.970 ms**. The output contained 103,997,880 token IDs. The benchmark used 16 pinned logical CPUs on a single Hugging Face RTX PRO 6000 host. This result covers full-document tokenization. It excludes sequence packing, training and GPU execution.
 
 ## What changed
@@ -26,6 +28,10 @@ The [same job](https://huggingface.co/jobs/josephmayo/6b1e977883f78225c4a297bc) 
 | Candidate f7e61cd2 | 228.071 | 226.208 | 227.970 | 456,191,381.9 |
 
 The full process also has startup and validation costs outside the benchmark clock. The official median from launch to exit fell from 41.0 s to 14.6 s. Halo passed all four checks for inputs, cold launches, whole launches and batch digests.
+
+## Platforms used
+
+Hugging Face Jobs hosted the [official comparison](https://huggingface.co/jobs/josephmayo/6b1e977883f78225c4a297bc) on one RTX PRO 6000 machine. The job took 348 seconds from creation through completion, including provisioning and the two preliminary comparison pairs. The reference workload ran on 16 pinned logical CPUs. Hugging Face Hub supplied the Qwen tokenizer and FineWeb-Edu sample. No model weights were loaded.
 
 ## Reproduce
 

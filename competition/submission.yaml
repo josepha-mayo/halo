@@ -76,5 +76,5 @@ limitations: This CPU benchmark includes loading and full-document tokenization.
   GPU kernels. The fast path depends on the pinned Qwen3 tokenizer assets. Other corpora may have different hit
   rates.
 extra:
-  model: Qwen/Qwen3-4B-Instruct-2507
-  reference_row: qwen3-4b-tokenization-cpu16
+  model: "Qwen/Qwen3-4B-Instruct-2507"
+  reference_row: "qwen3-4b-tokenization-cpu16"
