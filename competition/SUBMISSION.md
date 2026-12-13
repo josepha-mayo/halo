@@ -1,24 +1,37 @@
-# Gemma 4 native tokenization
+# Gemma 4 full-document tokenization
 
-Team lead: @josepha-mayo
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
+- Category: tokenization
+- Reference row: gemma4-26b-a4b-tokenization-cpu16
+- Best-use tracks: none
+- Team lead: @josepha-mayo
+- Branch of the public fork that holds the final code: opt-gemma-native
 
-- Track `opt-gemma`
-- Category `tokenization`
-- Reference row `gemma4-26b-a4b-tokenization-cpu16`
-- Public fork branch `opt-gemma-native`
+## What changed and why
 
-The official 100,000-document benchmark measured **56.444×** (28.423 s → 0.504 s) on RTX PRO 6000 with 16 pinned CPUs. The ordered and content digests matched across all eight launches.
+Workers parse disjoint sections of the merge list and restore source order before assigning ranks. A bit set tracks eligible pairs on short spans, so a merge updates only its neighbors. The encoder compares long keys byte for byte and releases worker buffers concurrently.
 
-Halo derives Unicode symbols and safe split points from the pinned tokenizer during each run. Workers parse separate sections of the merge list, then reassemble the edges in source order. For short spans, a bit set tracks eligible pairs. Each merge updates only its two neighbors. The original ranked map handles larger spans. Short keys move to a second cache only on displacement. Workers compare long keys byte for byte and release their buffers concurrently before the pool returns.
+## Result
 
-Run `python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-tokenization-cpu16` from the clean checkout on the stock Halo image. [Paired rerun and exact digests](RERUN.md) · [Official result](../competition/evidence/gemma-56-444/result.json) · [Writeup](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/gemma.md)
+**56.444× stock**. Median throughput rose from 3,642,380.9 to 205,591,202.0 text tokens per second on the whole sample of 100,000 FineWeb-Edu documents. One RTX 6000 PRO host used 16 pinned CPUs, one discarded warm-up per side and three interleaved cold runs per side. Full document lengths vary. No training batch or seed applies.
 
-## Reused work and limits
+## How to reproduce
 
-Model `google/gemma-4-26B-A4B-it`
+```bash
+python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-tokenization-cpu16
+```
 
-The native encoder builds on [Gigatoken 0.9.0](https://pypi.org/project/gigatoken/0.9.0/). This measures the raw-text tokenization path for one pinned Gemma tokenizer revision and one locked sample. It measures CPU work before packing or training.
+Allow about 6.574 minutes for the paired comparison. [Stock rerun and exact hashes](RERUN.md) · [Official report](evidence/gemma-56-444/official-report.txt) · [Public writeup](https://huggingface.co/spaces/josephmayo/halo-opt-hf-qwen3-preparation/blob/main/gemma.md)
+
+## What it builds on
+
+- https://pypi.org/project/gigatoken/0.9.0/
+
+## Limits
+
+Verified on the pinned Gemma 4 tokenizer, official 100,000-document sample and 16 CPUs on an RTX PRO 6000 host.
 
 ## Acknowledgment
 
-- Rules read and accepted by @josepha-mayo, 2026-12-03
+- Rules read and accepted by: @josepha-mayo, 2026-12-03

@@ -1,0 +1,10 @@
+{
+  "id": "6b1c6199cc12545d6562bed5",
+  "stage": "COMPLETED",
+  "flavor": "rtx-pro-6000",
+  "created_at": "2026-12-11T20:48:25.108000+00:00",
+  "finished_at": "2026-12-11T20:54:59.565000+00:00",
+  "url": "https://huggingface.co/jobs/josephmayo/6b1c6199cc12545d6562bed5",
+  "observed_elapsed_s": 394.457,
+  "cost_upper_estimate_usd": 0.32083333333333336
+}
